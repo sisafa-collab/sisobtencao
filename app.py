@@ -7,14 +7,13 @@ from urllib3.util.retry import Retry
 import streamlit as st
 
 st.set_page_config(
-    page_title="SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA - EM ANDAMENTO",
+    page_title="SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA",
     layout="wide",
 )
 
 BASE_URL = "https://dadosabertos.compras.gov.br"
 UASG_PADRAO = "787700"
 
-# Modalidades principais da Seção 10.1 do Manual v2.0
 MODALIDADES_PNCP = {
     5: "Pregão",
     6: "Dispensa de Licitação",
@@ -23,7 +22,6 @@ MODALIDADES_PNCP = {
     12: "Credenciamento",
 }
 
-# Exatamente as 20 colunas solicitadas para Contratações
 COLUNAS_CONTRATACOES = [
     "numeroControlePNCP",
     "anoCompraPncp",
@@ -47,7 +45,6 @@ COLUNAS_CONTRATACOES = [
     "dataEncerramentoPropostaPncp",
 ]
 
-# Colunas principais dos itens (Seção 10.6 do Manual v2.0)
 COLUNAS_ITENS = [
     "idCompra",
     "idContratacaoPNCP",
@@ -115,7 +112,7 @@ def consultar_paginas(
                 f"{BASE_URL}{endpoint}",
                 params=params,
                 headers=headers,
-                timeout=(10, 60),  # 10s para conectar, 60s para ler
+                timeout=(10, 60),
             )
             ultimo_status = resp.status_code
             if resp.status_code != 200:
@@ -143,7 +140,7 @@ def consultar_paginas(
 
 
 @st.cache_data(ttl=21600, show_spinner="Sincronizando contratações e itens da UG 787700...")
-def carregar_bases_completas(uasg: str, anos_historico: int = 2):
+def carregar_bases_completas(uasg: str, anos_historico: int = 1):
     hoje = date.today()
     data_ini = date(hoje.year - anos_historico + 1, 1, 1)
     dt_ini_str = data_ini.strftime("%Y-%m-%d")
@@ -170,7 +167,7 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
         if err:
             avisos.append(f"Modalidade {nome_mod}: {err}")
 
-    # 2. Itens das Contratações PNCP (Seção 10.6) — fatiado em semestres para evitar timeout
+    # 2. Itens das Contratações PNCP (Seção 10.6)
     lista_itens = []
     janelas_itens = fatiar_periodos(data_ini, hoje, max_dias=180)
 
@@ -187,7 +184,6 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
             tamanho_pagina=200,
         )
 
-        # Fallback caso a API exija materialOuServico ('M' e 'S')
         if status_j == 400 and not lote_j:
             for tipo in ["M", "S"]:
                 lote_tipo, _, err_t = consultar_paginas(
@@ -204,7 +200,6 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
             if err_j:
                 avisos.append(f"Itens ({ini_j} a {fim_j}): {err_j}")
 
-    # Montagem do DataFrame de Contratações (mantendo idCompra internamente para cruzamento)
     cols_internas_cont = ["idCompra"] + COLUNAS_CONTRATACOES
     if lista_pncp:
         df_c = pd.DataFrame(lista_pncp).drop_duplicates(subset=["idCompra"], keep="last")
@@ -218,7 +213,6 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
     else:
         df_c = pd.DataFrame(columns=cols_internas_cont)
 
-    # Montagem do DataFrame de Itens
     if lista_itens:
         df_i = pd.DataFrame(lista_itens)
         if "idCompraItem" in df_i.columns:
@@ -246,24 +240,25 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
     return df_c, df_i, ultima_sync, avisos
 
 
-# --- BARRA LATERAL ---
+# --- RENDERIZAÇÃO IMEDIATA DA INTERFACE ---
+st.title(f"📊 SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA (UG {UASG_PADRAO})")
+
 with st.sidebar:
     st.header("⚙️ Configurações")
     anos = st.selectbox(
         "Período de consulta",
         [1, 2, 3],
-        index=0,  # Começa com 1 ano (ano corrente) para carga ainda mais rápida
+        index=0,
         format_func=lambda x: f"Últimos {x} ano(s)",
     )
 
-    if st.button("🔄 Atualizar base agora", use_container_width=True):
+    if st.button("🔄 Atualizar base agora", width="stretch"):
         carregar_bases_completas.clear()
         st.rerun()
 
-# --- CARGA AUTOMÁTICA ---
+# --- CARGA DOS DADOS ---
 df, df_itens, ultima_sync, avisos_sync = carregar_bases_completas(UASG_PADRAO, anos)
 
-st.title(f"📊 SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA (UG {UASG_PADRAO})")
 if ultima_sync:
     st.caption(f"Base sincronizada automaticamente em: **{ultima_sync}** (Cache ativo por 6h)")
 
@@ -276,14 +271,12 @@ if df.empty:
     st.warning("Nenhuma contratação encontrada para a UG e período selecionados.")
     st.stop()
 
-# Cruzamento de metadados da contratação (processo/modalidade) para enriquecer a tabela de itens
 if not df_itens.empty:
     mapa_proc = df[["idCompra", "processo", "modalidadeNome", "numeroControlePNCP"]].drop_duplicates("idCompra")
     df_itens_enriq = df_itens.merge(mapa_proc, on="idCompra", how="left")
 else:
     df_itens_enriq = df_itens.copy()
 
-# Classificação das Dispensas com Disputa
 cond_aviso = (
     df["tipoInstrumentoConvocatorioNome"].fillna("").astype(str).str.strip().str.casefold()
     == "aviso de contratação direta"
@@ -298,18 +291,12 @@ if not df_disp.empty:
         lambda v: "🟢 Encerrada" if pd.notna(v) else "🟡 Em andamento"
     )
 
-# ==============================================================================
-# ABAS DO SISTEMA
-# ==============================================================================
 aba_dispensas, aba_itens, aba_geral = st.tabs([
     f"⚡ Dispensas c/ Disputa ({len(df_disp)})",
     f"📦 Itens e Vencedores ({len(df_itens_enriq)})",
     f"🏛️ Contratações ({len(df)})",
 ])
 
-# ------------------------------------------------------------------------------
-# ABA 1: DASHBOARD DE DISPENSAS COM DISPUTA + DETALHE DOS ITENS DA DISPENSA
-# ------------------------------------------------------------------------------
 with aba_dispensas:
     st.subheader("Aviso de Contratação Direta — Dispensa Com Disputa")
 
@@ -336,11 +323,10 @@ with aba_dispensas:
 
         st.dataframe(
             df_disp_view[["Status_Disputa"] + COLUNAS_CONTRATACOES],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
-        # Inspeção rápida dos itens de uma dispensa selecionada
         st.markdown("#### 🔍 Consultar itens e vencedor de uma Dispensa específica")
         opcoes_disp = {
             f"{row['processo']} | {row['numeroControlePNCP']} ({row['Status_Disputa']})": row["idCompra"]
@@ -351,22 +337,17 @@ with aba_dispensas:
             id_escolhido = opcoes_disp[escolha]
             itens_da_disp = df_itens_enriq[df_itens_enriq["idCompra"] == id_escolhido]
             if not itens_da_disp.empty:
-                st.dataframe(itens_da_disp, use_container_width=True, hide_index=True)
+                st.dataframe(itens_da_disp, width="stretch", hide_index=True)
             else:
-                st.caption("Nenhum item retornado para esta compra no período de inclusão consultado.")
+                st.caption("Nenhum item retornado para esta compra no período consultado.")
 
-# ------------------------------------------------------------------------------
-# ABA 2: DASHBOARD GERAL DE ITENS, VALORES ESTIMADOS E EMPRESAS VENCEDORAS
-# ------------------------------------------------------------------------------
 with aba_itens:
     st.subheader("Itens Licitados, Valores Homologados e Fornecedores Vencedores")
 
     if df_itens_enriq.empty:
         st.warning("Nenhum item retornado pelo endpoint 10.6 para o período selecionado.")
     else:
-        tot_est_itens = df_itens_enriq["valorTotal"].sum(min_count=1)
         tot_hom_itens = df_itens_enriq["valorTotalResultado"].sum(min_count=1)
-        tot_est_itens = 0.0 if pd.isna(tot_est_itens) else tot_est_itens
         tot_hom_itens = 0.0 if pd.isna(tot_hom_itens) else tot_hom_itens
 
         itens_com_res = df_itens_enriq[df_itens_enriq["valorTotalResultado"].notna()]
@@ -420,7 +401,7 @@ with aba_itens:
             "dataResultado",
             "numeroControlePNCP",
         ]
-        st.dataframe(df_itens_view[cols_exibir_itens], use_container_width=True, hide_index=True)
+        st.dataframe(df_itens_view[cols_exibir_itens], width="stretch", hide_index=True)
 
         csv_itens = df_itens_view[cols_exibir_itens].to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
         st.download_button(
@@ -430,12 +411,9 @@ with aba_itens:
             mime="text/csv",
         )
 
-# ------------------------------------------------------------------------------
-# ABA 3: TODAS AS CONTRATAÇÕES (APENAS AS 20 COLUNAS)
-# ------------------------------------------------------------------------------
 with aba_geral:
     st.subheader("Base Consolidada de Contratações (20 Colunas)")
-    st.dataframe(df[COLUNAS_CONTRATACOES], use_container_width=True, hide_index=True)
+    st.dataframe(df[COLUNAS_CONTRATACOES], width="stretch", hide_index=True)
 
     csv_geral = df[COLUNAS_CONTRATACOES].to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
     st.download_button(
