@@ -2,9 +2,14 @@ from datetime import date, timedelta
 import time
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import streamlit as st
 
-st.set_page_config(page_title="SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA - EM ANDAMENTO", layout="wide")
+st.set_page_config(
+    page_title="SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA - EM ANDAMENTO",
+    layout="wide",
+)
 
 BASE_URL = "https://dadosabertos.compras.gov.br"
 UASG_PADRAO = "787700"
@@ -18,8 +23,8 @@ MODALIDADES_PNCP = {
     12: "Credenciamento",
 }
 
-# Exatamente as 20 colunas solicitadas
-COLUNAS_DESEJADAS = [
+# Exatamente as 20 colunas solicitadas para Contratações
+COLUNAS_CONTRATACOES = [
     "numeroControlePNCP",
     "anoCompraPncp",
     "modalidadeNome",
@@ -64,7 +69,24 @@ COLUNAS_ITENS = [
     "dataResultado",
 ]
 
-def fatiar_anos(inicio: date, fim: date, max_dias: int = 364):
+
+def criar_sessao_http() -> requests.Session:
+    sessao = requests.Session()
+    estrategia_retry = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+    )
+    adaptador = HTTPAdapter(max_retries=estrategia_retry)
+    sessao.mount("https://", adaptador)
+    sessao.mount("http://", adaptador)
+    return sessao
+
+
+def fatiar_periodos(inicio: date, fim: date, max_dias: int = 180):
     janelas = []
     atual = inicio
     while atual <= fim:
@@ -73,32 +95,52 @@ def fatiar_anos(inicio: date, fim: date, max_dias: int = 364):
         atual = limite + timedelta(days=1)
     return janelas
 
-def consultar_paginas(endpoint: str, params_base: dict) -> tuple[list, int]:
+
+def consultar_paginas(
+    sessao: requests.Session,
+    endpoint: str,
+    params_base: dict,
+    tamanho_pagina: int = 250,
+) -> tuple[list, int, str | None]:
     registros = []
     pagina = 1
     headers = {"accept": "*/*"}
     ultimo_status = 200
+    erro_msg = None
 
     while True:
-        params = {**params_base, "pagina": pagina, "tamanhoPagina": 500}
-        resp = requests.get(f"{BASE_URL}{endpoint}", params=params, headers=headers, timeout=30)
-        ultimo_status = resp.status_code
-        if resp.status_code != 200:
+        params = {**params_base, "pagina": pagina, "tamanhoPagina": tamanho_pagina}
+        try:
+            resp = sessao.get(
+                f"{BASE_URL}{endpoint}",
+                params=params,
+                headers=headers,
+                timeout=(10, 60),  # 10s para conectar, 60s para ler
+            )
+            ultimo_status = resp.status_code
+            if resp.status_code != 200:
+                erro_msg = f"HTTP {resp.status_code} em {endpoint}"
+                break
+
+            payload = resp.json()
+            lote = payload.get("resultado", [])
+            if not lote:
+                break
+
+            registros.extend(lote)
+            if payload.get("paginasRestantes", 0) <= 0:
+                break
+
+            pagina += 1
+            time.sleep(0.2)
+
+        except requests.exceptions.RequestException as exc:
+            ultimo_status = 504
+            erro_msg = f"Instabilidade/Timeout em {endpoint}: {type(exc).__name__}"
             break
 
-        payload = resp.json()
-        lote = payload.get("resultado", [])
-        if not lote:
-            break
+    return registros, ultimo_status, erro_msg
 
-        registros.extend(lote)
-        if payload.get("paginasRestantes", 0) <= 0:
-            break
-
-        pagina += 1
-        time.sleep(0.15)
-
-    return registros, ultimo_status
 
 @st.cache_data(ttl=21600, show_spinner="Sincronizando contratações e itens da UG 787700...")
 def carregar_bases_completas(uasg: str, anos_historico: int = 2):
@@ -107,10 +149,14 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
     dt_ini_str = data_ini.strftime("%Y-%m-%d")
     dt_fim_str = hoje.strftime("%Y-%m-%d")
 
+    sessao = criar_sessao_http()
+    avisos = []
+
     # 1. Contratações PNCP (Seção 10.5)
     lista_pncp = []
-    for cod_mod in MODALIDADES_PNCP.keys():
-        itens, _ = consultar_paginas(
+    for cod_mod, nome_mod in MODALIDADES_PNCP.items():
+        itens, _, err = consultar_paginas(
+            sessao,
             "/modulo-contratacoes/1_consultarContratacoes_PNCP_14133",
             {
                 "unidadeOrgaoCodigoUnidade": str(uasg),
@@ -118,33 +164,50 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
                 "dataPublicacaoPncpFinal": dt_fim_str,
                 "codigoModalidade": cod_mod,
             },
+            tamanho_pagina=500,
         )
         lista_pncp.extend(itens)
+        if err:
+            avisos.append(f"Modalidade {nome_mod}: {err}")
 
-    # 2. Itens das Contratações PNCP (Seção 10.6)
-    params_itens_base = {
-        "unidadeOrgaoCodigoUnidade": int(uasg),
-        "dataInclusaoPncpInicial": dt_ini_str,
-        "dataInclusaoPncpFinal": dt_fim_str,
-    }
-    lista_itens, status_itens = consultar_paginas(
-        "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
-        params_itens_base,
-    )
+    # 2. Itens das Contratações PNCP (Seção 10.6) — fatiado em semestres para evitar timeout
+    lista_itens = []
+    janelas_itens = fatiar_periodos(data_ini, hoje, max_dias=180)
 
-    # Fallback caso a API exija materialOuServico ('M' e 'S')
-    if status_itens != 200 and not lista_itens:
-        for tipo in ["M", "S"]:
-            lote_tipo, _ = consultar_paginas(
-                "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
-                {**params_itens_base, "materialOuServico": tipo},
-            )
-            lista_itens.extend(lote_tipo)
+    for ini_j, fim_j in janelas_itens:
+        params_janela = {
+            "unidadeOrgaoCodigoUnidade": int(uasg),
+            "dataInclusaoPncpInicial": ini_j.strftime("%Y-%m-%d"),
+            "dataInclusaoPncpFinal": fim_j.strftime("%Y-%m-%d"),
+        }
+        lote_j, status_j, err_j = consultar_paginas(
+            sessao,
+            "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
+            params_janela,
+            tamanho_pagina=200,
+        )
+
+        # Fallback caso a API exija materialOuServico ('M' e 'S')
+        if status_j == 400 and not lote_j:
+            for tipo in ["M", "S"]:
+                lote_tipo, _, err_t = consultar_paginas(
+                    sessao,
+                    "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
+                    {**params_janela, "materialOuServico": tipo},
+                    tamanho_pagina=200,
+                )
+                lista_itens.extend(lote_tipo)
+                if err_t:
+                    avisos.append(err_t)
+        else:
+            lista_itens.extend(lote_j)
+            if err_j:
+                avisos.append(f"Itens ({ini_j} a {fim_j}): {err_j}")
 
     # Montagem do DataFrame de Contratações (mantendo idCompra internamente para cruzamento)
     cols_internas_cont = ["idCompra"] + COLUNAS_CONTRATACOES
     if lista_pncp:
-        df_c = pd.DataFrame(lista_pncp)
+        df_c = pd.DataFrame(lista_pncp).drop_duplicates(subset=["idCompra"], keep="last")
         for col in cols_internas_cont:
             if col not in df_c.columns:
                 df_c[col] = None
@@ -158,6 +221,11 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
     # Montagem do DataFrame de Itens
     if lista_itens:
         df_i = pd.DataFrame(lista_itens)
+        if "idCompraItem" in df_i.columns:
+            df_i = df_i.drop_duplicates(subset=["idCompraItem"], keep="last")
+        elif {"idCompra", "numeroItemCompra"}.issubset(df_i.columns):
+            df_i = df_i.drop_duplicates(subset=["idCompra", "numeroItemCompra"], keep="last")
+
         for col in COLUNAS_ITENS:
             if col not in df_i.columns:
                 df_i[col] = None
@@ -175,24 +243,34 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 2):
         df_i = pd.DataFrame(columns=COLUNAS_ITENS)
 
     ultima_sync = pd.Timestamp.now(tz="America/Sao_Paulo").strftime("%d/%m/%Y %H:%M")
-    return df_c, df_i, ultima_sync
+    return df_c, df_i, ultima_sync, avisos
 
 
 # --- BARRA LATERAL ---
 with st.sidebar:
     st.header("⚙️ Configurações")
-    anos = st.selectbox("Período de consulta", [1, 2, 3], index=1, format_func=lambda x: f"Últimos {x} ano(s)")
+    anos = st.selectbox(
+        "Período de consulta",
+        [1, 2, 3],
+        index=0,  # Começa com 1 ano (ano corrente) para carga ainda mais rápida
+        format_func=lambda x: f"Últimos {x} ano(s)",
+    )
 
     if st.button("🔄 Atualizar base agora", use_container_width=True):
-        carregar_pncp_filtrado.clear()
+        carregar_bases_completas.clear()
         st.rerun()
 
 # --- CARGA AUTOMÁTICA ---
-df, df_itens, ultima_sync = carregar_bases_completas(UASG_PADRAO, anos)
+df, df_itens, ultima_sync, avisos_sync = carregar_bases_completas(UASG_PADRAO, anos)
 
-st.title(f"📊 SISOBTENÇÃO — UG {UASG_PADRAO}")
+st.title(f"📊 SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA (UG {UASG_PADRAO})")
 if ultima_sync:
     st.caption(f"Base sincronizada automaticamente em: **{ultima_sync}** (Cache ativo por 6h)")
+
+if avisos_sync:
+    with st.expander("⚠️ Avisos da última sincronização com o Compras.gov.br", expanded=False):
+        for av in set(avisos_sync):
+            st.warning(av)
 
 if df.empty:
     st.warning("Nenhuma contratação encontrada para a UG e período selecionados.")
@@ -291,7 +369,6 @@ with aba_itens:
         tot_est_itens = 0.0 if pd.isna(tot_est_itens) else tot_est_itens
         tot_hom_itens = 0.0 if pd.isna(tot_hom_itens) else tot_hom_itens
 
-        # Economia calculada apenas nos itens que já têm resultado homologado
         itens_com_res = df_itens_enriq[df_itens_enriq["valorTotalResultado"].notna()]
         economia = (itens_com_res["valorTotal"].fillna(0) - itens_com_res["valorTotalResultado"].fillna(0)).sum()
 
