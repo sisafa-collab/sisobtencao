@@ -18,6 +18,29 @@ MODALIDADES_PNCP = {
     12: "Credenciamento",
 }
 
+# Exatamente as 20 colunas solicitadas
+COLUNAS_DESEJADAS = [
+    "numeroControlePNCP",
+    "anoCompraPncp",
+    "modalidadeNome",
+    "srp",
+    "amparoLegalNome",
+    "amparoLegalDescricao",
+    "informacaoComplementar",
+    "processo",
+    "objetoCompra",
+    "existeResultado",
+    "situacaoCompraNomePncp",
+    "tipoInstrumentoConvocatorioNome",
+    "modoDisputaNomePncp",
+    "valorTotalEstimado",
+    "valorTotalHomologado",
+    "dataInclusaoPncp",
+    "dataAtualizacaoPncp",
+    "dataPublicacaoPncp",
+    "dataAberturaPropostaPncp",
+    "dataEncerramentoPropostaPncp",
+]
 
 def fatiar_anos(inicio: date, fim: date, max_dias: int = 364):
     janelas = []
@@ -27,7 +50,6 @@ def fatiar_anos(inicio: date, fim: date, max_dias: int = 364):
         janelas.append((atual, limite))
         atual = limite + timedelta(days=1)
     return janelas
-
 
 def consultar_paginas(endpoint: str, params_base: dict) -> list:
     registros = []
@@ -55,12 +77,11 @@ def consultar_paginas(endpoint: str, params_base: dict) -> list:
     return registros
 
 
-@st.cache_data(ttl=21600, show_spinner="Sincronizando bases da UG 787700 no Compras.gov.br...")
-def carregar_todas_bases(uasg: str, anos_historico: int = 2):
+@st.cache_data(ttl=21600, show_spinner="Sincronizando contratações da UG 787700...")
+def carregar_pncp_filtrado(uasg: str, anos_historico: int = 2):
     hoje = date.today()
     data_ini = date(hoje.year - anos_historico + 1, 1, 1)
 
-    # 1. Contratações PNCP (Lei 14.133/2021)
     lista_pncp = []
     for cod_mod in MODALIDADES_PNCP.keys():
         itens = consultar_paginas(
@@ -74,89 +95,167 @@ def carregar_todas_bases(uasg: str, anos_historico: int = 2):
         )
         lista_pncp.extend(itens)
 
-    # 2. Módulo Legado (Licitações - janelas de até 365 dias)
-    lista_legado = []
-    for ini_j, fim_j in fatiar_anos(data_ini, hoje, max_dias=364):
-        itens = consultar_paginas(
-            "/modulo-legado/1_consultarLicitacao",
-            {
-                "uasg": int(uasg),
-                "data_publicacao_inicial": ini_j.strftime("%Y-%m-%d"),
-                "data_publicacao_final": fim_j.strftime("%Y-%m-%d"),
-            },
-        )
-        lista_legado.extend(itens)
+    if not lista_pncp:
+        return pd.DataFrame(columns=COLUNAS_DESEJADAS), ""
 
-    # 3. Contratos da UG
-    lista_contratos = consultar_paginas(
-        "/modulo-contratos/1_consultarContratos",
-        {
-            "codigoUnidadeGestora": int(uasg),
-            "dataVigenciaInicialMin": data_ini.strftime("%Y-%m-%d"),
-            "dataVigenciaInicialMax": hoje.strftime("%Y-%m-%d"),
-        },
-    )
+    df_bruto = pd.DataFrame(lista_pncp)
 
-    df_pncp = pd.DataFrame(lista_pncp)
-    df_legado = pd.DataFrame(lista_legado)
-    df_contratos = pd.DataFrame(lista_contratos)
+    # Garante todas as 20 colunas na ordem exata, mesmo se alguma vier ausente
+    for col in COLUNAS_DESEJADAS:
+        if col not in df_bruto.columns:
+            df_bruto[col] = None
+
+    df = df_bruto[COLUNAS_DESEJADAS].copy()
+
+    # Limpeza de tipagem para exibição e cálculos
+    df["anoCompraPncp"] = pd.to_numeric(df["anoCompraPncp"], errors="coerce").astype("Int64")
+    df["valorTotalEstimado_num"] = pd.to_numeric(df["valorTotalEstimado"], errors="coerce")
+    df["valorTotalHomologado_num"] = pd.to_numeric(df["valorTotalHomologado"], errors="coerce")
+
     ultima_sync = pd.Timestamp.now(tz="America/Sao_Paulo").strftime("%d/%m/%Y %H:%M")
+    return df, ultima_sync
 
-    return df_pncp, df_legado, df_contratos, ultima_sync
 
-
-# --- BARRA LATERAL (CONTROLE DE CACHE E FILTROS) ---
+# --- BARRA LATERAL ---
 with st.sidebar:
-    st.header("⚙️ Painel de Controle")
-    anos = st.selectbox("Janela histórica", [1, 2, 3], index=1, format_func=lambda x: f"Últimos {x} ano(s)")
+    st.header("⚙️ Configurações")
+    anos = st.selectbox("Período de consulta", [1, 2, 3], index=1, format_func=lambda x: f"Últimos {x} ano(s)")
 
-    if st.button("🔄 Atualizar dados da API agora", use_container_width=True):
-        carregar_todas_bases.clear()
+    if st.button("🔄 Atualizar base agora", use_container_width=True):
+        carregar_pncp_filtrado.clear()
         st.rerun()
 
-# --- CARGA AUTOMÁTICA (SEM PRECISAR CLICAR EM BUSCAR) ---
-df_pncp, df_legado, df_contratos, ultima_sync = carregar_todas_bases(UASG_PADRAO, anos)
+# --- CARGA AUTOMÁTICA ---
+df, ultima_sync = carregar_pncp_filtrado(UASG_PADRAO, anos)
 
-st.title(f"📊 Painel de Obtenção e Contratos — UG {UASG_PADRAO}")
-st.caption(f"Base sincronizada automaticamente em: **{ultima_sync}** (Cache ativo por 6h)")
+st.title(f"📊 SISOBTENÇÃO — UG {UASG_PADRAO}")
+if ultima_sync:
+    st.caption(f"Base sincronizada automaticamente em: **{ultima_sync}** (Cache ativo por 6h)")
 
-# --- DASHBOARD AUTOMÁTICO ---
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Contratações PNCP (14.133)", len(df_pncp))
-c2.metric("Licitações (Legado)", len(df_legado))
-c3.metric("Contratos Vigentes/Período", len(df_contratos))
+if df.empty:
+    st.warning("Nenhum registro encontrado para a UG e período selecionados.")
+    st.stop()
 
-vol_homologado = pd.to_numeric(df_pncp.get("valorTotalHomologado", 0), errors="coerce").sum() if not df_pncp.empty else 0.0
-c4.metric("Homologado PNCP", f"R$ {vol_homologado:,.2f}")
+# ==============================================================================
+# CLASSIFICAÇÃO DAS DISPENSAS (REGRA DE NEGÓCIO)
+# ==============================================================================
+cond_aviso_direto = (
+    df["tipoInstrumentoConvocatorioNome"].fillna("").astype(str).str.strip().str.casefold()
+    == "aviso de contratação direta"
+)
+cond_dispensa_disputa = (
+    df["modoDisputaNomePncp"].fillna("").astype(str).str.strip().str.casefold()
+    == "dispensa com disputa"
+)
 
-aba_pncp, aba_legado, aba_contratos = st.tabs([
-    "🏛️ Contratações PNCP (14.133)",
-    "📁 Licitações (Legado)",
-    "📑 Contratos",
+df_dispensas_disputa = df[cond_aviso_direto & cond_dispensa_disputa].copy()
+
+if not df_dispensas_disputa.empty:
+    # None / NaN -> Em andamento | Valor preenchido -> Encerrada
+    df_dispensas_disputa["Status_Disputa"] = df_dispensas_disputa["valorTotalHomologado_num"].apply(
+        lambda v: "🟢 Encerrada" if pd.notna(v) else "🟡 Em andamento"
+    )
+
+# ==============================================================================
+# ABAS DO SISTEMA
+# ==============================================================================
+aba_dispensas, aba_geral = st.tabs([
+    f"⚡ Dashboard de Dispensas ({len(df_dispensas_disputa)})",
+    f"🏛️ Todas as Contratações ({len(df)})",
 ])
 
-with aba_pncp:
-    if not df_pncp.empty:
-        col_g1, col_g2 = st.columns(2)
-        with col_g1:
-            st.subheader("Processos por Modalidade")
-            st.bar_chart(df_pncp["modalidadeNome"].value_counts())
-        with col_g2:
-            st.subheader("Processos por Situação")
-            st.bar_chart(df_pncp["situacaoCompraNomePncp"].value_counts())
+# ------------------------------------------------------------------------------
+# ABA 1: DASHBOARD ESPECÍFICO DE DISPENSAS COM DISPUTA
+# ------------------------------------------------------------------------------
+with aba_dispensas:
+    st.subheader("Aviso de Contratação Direta — Dispensa Com Disputa")
 
-        st.dataframe(df_pncp, use_container_width=True, hide_index=True)
+    if df_dispensas_disputa.empty:
+        st.info("Nenhuma dispensa com disputa ('Aviso de Contratação Direta' + 'Dispensa Com Disputa') encontrada no período.")
     else:
-        st.info("Nenhuma contratação PNCP encontrada no período.")
+        df_andamento = df_dispensas_disputa[df_dispensas_disputa["Status_Disputa"] == "🟡 Em andamento"].copy()
+        df_encerradas = df_dispensas_disputa[df_dispensas_disputa["Status_Disputa"] == "🟢 Encerrada"].copy()
 
-with aba_legado:
-    if not df_legado.empty:
-        st.dataframe(df_legado, use_container_width=True, hide_index=True)
-    else:
-        st.info("Nenhuma licitação no módulo legado para o período.")
+        est_andamento = df_andamento["valorTotalEstimado_num"].sum(min_count=1)
+        est_andamento = 0.0 if pd.isna(est_andamento) else est_andamento
 
-with aba_contratos:
-    if not df_contratos.empty:
-        st.dataframe(df_contratos, use_container_width=True, hide_index=True)
-    else:
-        st.info("Nenhum contrato encontrado para o período.")
+        hom_encerradas = df_encerradas["valorTotalHomologado_num"].sum(min_count=1)
+        hom_encerradas = 0.0 if pd.isna(hom_encerradas) else hom_encerradas
+
+        # KPIs Principais
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Total c/ Disputa", len(df_dispensas_disputa))
+        k2.metric("🟡 Em Andamento", len(df_andamento))
+        k3.metric("🟢 Encerradas", len(df_encerradas))
+        k4.metric("Estimado (Em Andamento)", f"R$ {est_andamento:,.2f}")
+        k5.metric("Homologado (Encerradas)", f"R$ {hom_encerradas:,.2f}")
+
+        st.divider()
+
+        # Gráficos Automáticos
+        g1, g2 = st.columns(2)
+        with g1:
+            st.markdown("**Status das Disputas (Andamento vs. Encerradas)**")
+            st.bar_chart(df_dispensas_disputa["Status_Disputa"].value_counts())
+        with g2:
+            st.markdown("**Situação Oficial no PNCP**")
+            st.bar_chart(df_dispensas_disputa["situacaoCompraNomePncp"].value_counts())
+
+        st.divider()
+
+        # Filtro rápido por status
+        filtro_status = st.radio(
+            "Exibir processos:",
+            ["Todos", "🟡 Em andamento", "🟢 Encerrada"],
+            horizontal=True,
+        )
+
+        df_disp_exibir = df_dispensas_disputa.copy()
+        if filtro_status != "Todos":
+            df_disp_exibir = df_disp_exibir[df_disp_exibir["Status_Disputa"] == filtro_status]
+
+        colunas_tabela_disp = ["Status_Disputa"] + COLUNAS_DESEJADAS
+        st.dataframe(
+            df_disp_exibir[colunas_tabela_disp],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        csv_disp = df_disp_exibir[colunas_tabela_disp].to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
+        st.download_button(
+            "📥 Baixar Dispensas com Disputa (CSV)",
+            data=csv_disp,
+            file_name=f"dispensas_disputa_ug_{UASG_PADRAO}.csv",
+            mime="text/csv",
+        )
+
+# ------------------------------------------------------------------------------
+# ABA 2: VISÃO GERAL (APENAS AS 20 COLUNAS)
+# ------------------------------------------------------------------------------
+with aba_geral:
+    st.subheader("Base Consolidada (20 Colunas Selecionadas)")
+
+    col_f1, col_f2 = st.columns([1, 2])
+    mod_filtro = col_f1.multiselect(
+        "Filtrar por Modalidade:",
+        options=sorted(df["modalidadeNome"].dropna().unique()),
+        default=[],
+    )
+    termo = col_f2.text_input("Buscar por Processo, Objeto ou Controle PNCP:")
+
+    df_geral = df[COLUNAS_DESEJADAS].copy()
+    if mod_filtro:
+        df_geral = df_geral[df_geral["modalidadeNome"].isin(mod_filtro)]
+    if termo:
+        mask = df_geral.astype(str).apply(lambda c: c.str.contains(termo, case=False, na=False)).any(axis=1)
+        df_geral = df_geral[mask]
+
+    st.dataframe(df_geral, use_container_width=True, hide_index=True)
+
+    csv_geral = df_geral.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
+    st.download_button(
+        "📥 Baixar Base Geral (CSV)",
+        data=csv_geral,
+        file_name=f"contratacoes_ug_{UASG_PADRAO}.csv",
+        mime="text/csv",
+    )
