@@ -162,11 +162,104 @@ def consultar_paginas(
 
 
 # ==============================================================================
-# ETAPA 1 (RÁPIDA): CARGA DAS CONTRATAÇÕES (SEÇÃO 10.5)
+# ETAPA 1: CARGA DAS CONTRATAÇÕES (SEÇÃO 10.5)
+# ==============================================================================
+@st.cache_data(ttl=21600, show_spinner="Carregando contratações da UG 787700...")
+def carregar_contratacoes(uasg: str, anos_historico: int = 1):
+    hoje = date.today()
+    data_ini = date(hoje.year - anos_historico + 1, 1, 1)
+    dt_ini_str = data_ini.strftime("%Y-%m-%d")
+    dt_fim_str = hoje.strftime("%Y-%m-%d")
+
+    sessao = criar_sessao_http(max_retries=1)
+    lista_pncp = []
+    avisos = []
+
+    for cod_mod, nome_mod in MODALIDADES_PNCP.items():
+        itens, _, err = consultar_paginas(
+            sessao,
+            "/modulo-contratacoes/1_consultarContratacoes_PNCP_14133",
+            {
+                "unidadeOrgaoCodigoUnidade": str(uasg),
+                "dataPublicacaoPncpInicial": dt_ini_str,
+                "dataPublicacaoPncpFinal": dt_fim_str,
+                "codigoModalidade": cod_mod,
+            },
+            tamanho_pagina=500,
+            timeout_leitura=25,
+        )
+        lista_pncp.extend(itens)
+        if err:
+            avisos.append(f"{nome_mod}: {err}")
+
+    cols_internas = ["idCompra"] + COLUNAS_CONTRATACOES
+    if lista_pncp:
+        df_c = pd.DataFrame(lista_pncp).drop_duplicates(subset=["idCompra"], keep="last")
+        for col in cols_internas:
+            if col not in df_c.columns:
+                df_c[col] = None
+        df_c = df_c[cols_internas].copy()
+        df_c["idCompra"] = df_c["idCompra"].fillna("").astype(str).str.strip()
+        df_c["anoCompraPncp"] = pd.to_numeric(df_c["anoCompraPncp"], errors="coerce").astype("Int64")
+        df_c["valorTotalEstimado_num"] = pd.to_numeric(df_c["valorTotalEstimado"], errors="coerce")
+        df_c["valorTotalHomologado_num"] = pd.to_numeric(df_c["valorTotalHomologado"], errors="coerce")
+    else:
+        df_c = pd.DataFrame(columns=cols_internas)
+
+    ultima_sync = pd.Timestamp.now(tz="America/Sao_Paulo").strftime("%d/%m/%Y %H:%M")
+    return df_c, ultima_sync, avisos
+
+
+# ==============================================================================
+# ETAPA 2: CONSULTA CACHEADA POR IDCOMPRA (SEÇÕES 10.6 E 10.7)
 # ==============================================================================
 @st.cache_data(ttl=21600, show_spinner=False)
-def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
+def consultar_detalhe_compra(uasg: str, id_comp: str):
     sessao = criar_sessao_http(max_retries=1)
+    avisos = []
+
+    # 1. Itens da contratação específica (Seção 10.6)
+    lote_it, status_it, err_it = consultar_paginas(
+        sessao,
+        "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
+        {"idCompra": str(id_comp)},
+        tamanho_pagina=500,
+        timeout_leitura=20,
+    )
+    if status_it == 400 and not lote_it:
+        lote_it, _, err_it = consultar_paginas(
+            sessao,
+            "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
+            {"idCompra": str(id_comp), "unidadeOrgaoCodigoUnidade": str(uasg)},
+            tamanho_pagina=500,
+            timeout_leitura=20,
+        )
+    if err_it:
+        avisos.append(f"Itens [{id_comp}]: {err_it}")
+
+    # 2. Resultado homologado / vencedor da contratação específica (Seção 10.7)
+    lote_res, status_res, err_res = consultar_paginas(
+        sessao,
+        "/modulo-contratacoes/3_consultarResultadoItensContratacoes_PNCP_14133",
+        {"idCompra": str(id_comp)},
+        tamanho_pagina=500,
+        timeout_leitura=20,
+    )
+    if status_res == 400 and not lote_res:
+        lote_res, _, err_res = consultar_paginas(
+            sessao,
+            "/modulo-contratacoes/3_consultarResultadoItensContratacoes_PNCP_14133",
+            {"idCompra": str(id_comp), "unidadeOrgaoCodigoUnidade": str(uasg)},
+            tamanho_pagina=500,
+            timeout_leitura=20,
+        )
+    if err_res:
+        avisos.append(f"Resultados [{id_comp}]: {err_res}")
+
+    return lote_it, lote_res, avisos
+
+
+def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
     lista_itens = []
     lista_resultados = []
     avisos = []
@@ -176,63 +269,24 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
 
     for idx, id_comp in enumerate(ids_compra, start=1):
         barra.progress(idx / total, text=f"Buscando itens e vencedor ({idx}/{total}) — Compra {id_comp}...")
-
-        # 1. Itens da contratação específica (Seção 10.6)
-        lote_it, status_it, err_it = consultar_paginas(
-            sessao,
-            "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
-            {"idCompra": str(id_comp)},
-            tamanho_pagina=500,
-            timeout_leitura=20,
-        )
-        # Fallback caso o endpoint exija a UG junto com o idCompra
-        if status_it == 400 and not lote_it:
-            lote_it, _, err_it = consultar_paginas(
-                sessao,
-                "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
-                {"idCompra": str(id_comp), "unidadeOrgaoCodigoUnidade": str(uasg)},
-                tamanho_pagina=500,
-                timeout_leitura=20,
-            )
-
+        lote_it, lote_res, av_comp = consultar_detalhe_compra(uasg, id_comp)
         lista_itens.extend(lote_it)
-        if err_it:
-            avisos.append(f"Itens [{id_comp}]: {err_it}")
-
-        # 2. Resultado homologado / vencedor da contratação específica (Seção 10.7)
-        lote_res, status_res, err_res = consultar_paginas(
-            sessao,
-            "/modulo-contratacoes/3_consultarResultadoItensContratacoes_PNCP_14133",
-            {"idCompra": str(id_comp)},
-            tamanho_pagina=500,
-            timeout_leitura=20,
-        )
-        if status_res == 400 and not lote_res:
-            lote_res, _, err_res = consultar_paginas(
-                sessao,
-                "/modulo-contratacoes/3_consultarResultadoItensContratacoes_PNCP_14133",
-                {"idCompra": str(id_comp), "unidadeOrgaoCodigoUnidade": str(uasg)},
-                tamanho_pagina=500,
-                timeout_leitura=20,
-            )
-
         lista_resultados.extend(lote_res)
-        if err_res:
-            avisos.append(f"Resultados [{id_comp}]: {err_res}")
-
-        time.sleep(0.08)
+        avisos.extend(av_comp)
 
     barra.empty()
 
     # Trata DataFrame 10.6 (Itens)
     if lista_itens:
         df_i = pd.DataFrame(lista_itens)
-        if "idCompraItem" in df_i.columns and df_i["idCompraItem"].notna().any():
-            df_i = df_i.drop_duplicates(subset=["idCompraItem"], keep="last")
         for col in COLUNAS_ITENS_10_6:
             if col not in df_i.columns:
                 df_i[col] = None
         df_i = df_i[COLUNAS_ITENS_10_6].copy()
+        df_i["idCompra"] = df_i["idCompra"].fillna("").astype(str).str.strip()
+        df_i["idCompraItem"] = df_i["idCompraItem"].fillna("").astype(str).str.strip()
+        if (df_i["idCompraItem"] != "").any():
+            df_i = df_i.drop_duplicates(subset=["idCompraItem"], keep="last")
         for col_num in [
             "quantidade",
             "valorUnitarioEstimado",
@@ -248,12 +302,14 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
     # Trata DataFrame 10.7 (Resultados Homologados)
     if lista_resultados:
         df_r = pd.DataFrame(lista_resultados)
-        if "idCompraItem" in df_r.columns and df_r["idCompraItem"].notna().any():
-            df_r = df_r.drop_duplicates(subset=["idCompraItem"], keep="last")
         for col in COLUNAS_RESULTADOS_10_7:
             if col not in df_r.columns:
                 df_r[col] = None
         df_r = df_r[COLUNAS_RESULTADOS_10_7].copy()
+        df_r["idCompra"] = df_r["idCompra"].fillna("").astype(str).str.strip()
+        df_r["idCompraItem"] = df_r["idCompraItem"].fillna("").astype(str).str.strip()
+        if (df_r["idCompraItem"] != "").any():
+            df_r = df_r.drop_duplicates(subset=["idCompraItem"], keep="last")
         for col_num in [
             "quantidadeHomologada",
             "valorUnitarioHomologado",
@@ -265,112 +321,6 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
         df_r = pd.DataFrame(columns=COLUNAS_RESULTADOS_10_7)
 
     return df_i, df_r, avisos
-
-
-# ==============================================================================
-# ETAPA 2 (SOB DEMANDA): ITENS (10.6) E RESULTADOS/VENCEDORES (10.7)
-# ==============================================================================
-@st.cache_data(ttl=21600, show_spinner=False)
-def carregar_itens_e_resultados(uasg: str, anos_historico: int = 1):
-    hoje = date.today()
-    data_ini = date(hoje.year - anos_historico + 1, 1, 1)
-    janelas = fatiar_periodos(data_ini, hoje, max_dias=180)
-
-    sessao = criar_sessao_http(max_retries=1)
-    lista_itens = []
-    lista_resultados = []
-    avisos = []
-
-    barra = st.progress(0, text="Iniciando busca de itens e resultados...")
-    total_etapas = len(janelas) * 2
-    etapa_atual = 0
-
-    for ini_j, fim_j in janelas:
-        ini_str = ini_j.strftime("%Y-%m-%d")
-        fim_str = fim_j.strftime("%Y-%m-%d")
-
-        # Passo A: Resultados Homologados dos Itens (Seção 10.7 — rápido, exige só UG + datas)
-        etapa_atual += 1
-        barra.progress(etapa_atual / total_etapas, text=f"Buscando resultados homologados ({ini_str} a {fim_str})...")
-        lote_res, _, err_res = consultar_paginas(
-            sessao,
-            "/modulo-contratacoes/3_consultarResultadoItensContratacoes_PNCP_14133",
-            {
-                "unidadeOrgaoCodigoUnidade": str(uasg),
-                "dataResultadoPncpInicial": ini_str,
-                "dataResultadoPncpFinal": fim_str,
-            },
-            tamanho_pagina=500,
-            timeout_leitura=20,
-        )
-        lista_resultados.extend(lote_res)
-        if err_res:
-            avisos.append(f"Resultados 10.7 ({ini_str} a {fim_str}): {err_res}")
-
-        # Passo B: Itens das Contratações (Seção 10.6 — com materialOuServico='M' e 'S')
-        etapa_atual += 1
-        barra.progress(etapa_atual / total_etapas, text=f"Buscando detalhamento de itens ({ini_str} a {fim_str})...")
-        for tipo in ["M", "S"]:
-            lote_it, _, err_it = consultar_paginas(
-                sessao,
-                "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
-                {
-                    "unidadeOrgaoCodigoUnidade": int(uasg),
-                    "materialOuServico": tipo,
-                    "dataInclusaoPncpInicial": ini_str,
-                    "dataInclusaoPncpFinal": fim_str,
-                },
-                tamanho_pagina=250,
-                timeout_leitura=18,
-            )
-            lista_itens.extend(lote_it)
-            if err_it:
-                avisos.append(f"Itens 10.6 [{tipo}] ({ini_str} a {fim_str}): {err_it}")
-
-    barra.empty()
-
-    # Trata DataFrame 10.6 (Itens)
-    if lista_itens:
-        df_i = pd.DataFrame(lista_itens)
-        if "idCompraItem" in df_i.columns:
-            df_i = df_i.drop_duplicates(subset=["idCompraItem"], keep="last")
-        for col in COLUNAS_ITENS_10_6:
-            if col not in df_i.columns:
-                df_i[col] = None
-        df_i = df_i[COLUNAS_ITENS_10_6].copy()
-        for col_num in [
-            "quantidade",
-            "valorUnitarioEstimado",
-            "valorTotal",
-            "quantidadeResultado",
-            "valorUnitarioResultado",
-            "valorTotalResultado",
-        ]:
-            df_i[col_num] = pd.to_numeric(df_i[col_num], errors="coerce")
-    else:
-        df_i = pd.DataFrame(columns=COLUNAS_ITENS_10_6)
-
-    # Trata DataFrame 10.7 (Resultados Homologados)
-    if lista_resultados:
-        df_r = pd.DataFrame(lista_resultados)
-        if "idCompraItem" in df_r.columns:
-            df_r = df_r.drop_duplicates(subset=["idCompraItem"], keep="last")
-        for col in COLUNAS_RESULTADOS_10_7:
-            if col not in df_r.columns:
-                df_r[col] = None
-        df_r = df_r[COLUNAS_RESULTADOS_10_7].copy()
-        for col_num in [
-            "quantidadeHomologada",
-            "valorUnitarioHomologado",
-            "valorTotalHomologado",
-            "percentualDesconto",
-        ]:
-            df_r[col_num] = pd.to_numeric(df_r[col_num], errors="coerce")
-    else:
-        df_r = pd.DataFrame(columns=COLUNAS_RESULTADOS_10_7)
-
-    return df_i, df_r, avisos
-
 
 # ==============================================================================
 # INTERFACE PRINCIPAL
