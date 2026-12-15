@@ -1002,77 +1002,87 @@ with aba_geral:
 with aba_adesao:
     st.subheader("🤝 Encontrar Atas de Registro de Preços para carona")
     st.caption(
-        "1º) Escolha Material ou Serviço. 2º) Digite uma palavra-chave (mín. 3 letras) ou o código CATMAT/CATSER para carregar a lista."
+        "Selecione primeiro se deseja pesquisar um Material (CATMAT) ou um Serviço (CATSER)."
     )
 
-    col_a1, col_a2 = st.columns([1, 3])
-    tipo_item_arp = col_a1.selectbox(
+    # 1º PASSO: Aparece apenas o seletor de natureza do item
+    tipo_item_arp = st.selectbox(
         "1️⃣ Tipo de item:",
-        ["Material", "Serviço"],
+        ["", "Material", "Serviço"],
+        format_func=lambda x: "Selecione Material ou Serviço..." if x == "" else x,
         key="arp_tipo_item",
         on_change=limpar_busca_arp,
     )
 
-    termo_arp = col_a2.text_input(
-        f"2️⃣ Nome, palavra-chave ou código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'}:",
-        placeholder="Ex: SERINGA, LUVA, DERMA, LIMPEZA, VIGILANCIA...",
-        key="arp_termo_busca",
-    )
+    # 2º PASSO: Só aparece depois que o usuário escolhe Material ou Serviço
+    if tipo_item_arp:
+        catalogo_nome = "CATMAT" if tipo_item_arp == "Material" else "CATSER"
+        exemplo_busca = (
+            "Ex: SERINGA, LUVA, DERMA, DIPIRONA ou código CATMAT..."
+            if tipo_item_arp == "Material"
+            else "Ex: LIMPEZA, VIGILANCIA, MANUTENCAO ou código CATSER..."
+        )
 
-    apenas_federal = st.checkbox(
-        "Buscar somente atas da esfera federal",
-        value=True,
-        key="arp_apenas_federal",
-    )
+        termo_arp = st.text_input(
+            f"2️⃣ Pesquisar {tipo_item_arp.lower()} ({catalogo_nome}) — digite ao menos 3 letras ou o código:",
+            placeholder=exemplo_busca,
+            key="arp_termo_busca",
+        )
 
-    selecao_arp = None
-    termo_arp_limpo = termo_arp.strip() if termo_arp else ""
+        apenas_federal = st.checkbox(
+            "Buscar somente atas da esfera federal",
+            value=True,
+            key="arp_apenas_federal",
+        )
 
-    if len(termo_arp_limpo) >= 3 or termo_arp_limpo.isdigit():
-        with st.spinner("Consultando catálogo oficial CATMAT/CATSER e PNCP..."):
-            df_cat_arp = buscar_catalogo_item(tipo_item_arp, termo_arp_limpo)
+        selecao_arp = None
+        termo_arp_limpo = termo_arp.strip() if termo_arp else ""
 
-        if not df_cat_arp.empty:
-            df_cat_arp["rotulo"] = (
-                df_cat_arp["codigoItem"].astype(str)
-                + " — "
-                + df_cat_arp["descricaoItem"].astype(str).str.slice(0, 120)
-            )
-            sel_cat = st.selectbox(
-                f"3️⃣ Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'} ({len(df_cat_arp)} encontrado(s)):",
-                df_cat_arp["rotulo"].tolist(),
-                key="arp_sel_catalogo",
-            )
-            selecao_arp = {"origem": "CATALOGO", "codigo": int(sel_cat.split(" — ")[0])}
+        if len(termo_arp_limpo) >= 3 or termo_arp_limpo.isdigit():
+            with st.spinner(f"Consultando catálogo oficial {catalogo_nome} e PNCP..."):
+                df_cat_arp = buscar_catalogo_item(tipo_item_arp, termo_arp_limpo)
+
+            if not df_cat_arp.empty:
+                df_cat_arp["rotulo"] = (
+                    df_cat_arp["codigoItem"].astype(str)
+                    + " — "
+                    + df_cat_arp["descricaoItem"].astype(str).str.slice(0, 120)
+                )
+                sel_cat = st.selectbox(
+                    f"3️⃣ Selecione o {tipo_item_arp.lower()} no catálogo {catalogo_nome} ({len(df_cat_arp)} encontrado(s)):",
+                    df_cat_arp["rotulo"].tolist(),
+                    key="arp_sel_catalogo",
+                )
+                selecao_arp = {"origem": "CATALOGO", "codigo": int(sel_cat.split(" — ")[0])}
+            else:
+                st.selectbox(
+                    f"3️⃣ Selecione o {tipo_item_arp.lower()} no catálogo {catalogo_nome}:",
+                    [f"Busca direta no PNCP pelo termo: '{termo_arp_limpo}'"],
+                    disabled=True,
+                    key="arp_sel_catalogo_pncp",
+                )
+                st.info(
+                    f"Nenhum código exato no {catalogo_nome} para '{termo_arp_limpo}'. Ao clicar no botão abaixo, a busca será feita diretamente nas atas vigentes do PNCP."
+                )
+                selecao_arp = {"origem": "PNCP_TERMO", "termo": termo_arp_limpo}
         else:
             st.selectbox(
-                f"3️⃣ Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'}:",
-                [f"Busca direta no PNCP pelo termo: '{termo_arp_limpo}'"],
+                f"3️⃣ Selecione o {tipo_item_arp.lower()} no catálogo {catalogo_nome}:",
+                [f"Digite ao menos 3 letras (ou o código {catalogo_nome}) acima e pressione Enter..."],
                 disabled=True,
-                key="arp_sel_catalogo_pncp",
+                key="arp_sel_catalogo_aguardando",
             )
-            st.info(
-                f"Nenhum código exato no catálogo para '{termo_arp_limpo}'. Ao clicar no botão abaixo, a busca será feita diretamente nas atas vigentes do PNCP."
-            )
-            selecao_arp = {"origem": "PNCP_TERMO", "termo": termo_arp_limpo}
-    else:
-        st.selectbox(
-            f"3️⃣ Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'}:",
-            ["Digite ao menos 3 letras (ou o código numérico) acima e pressione Enter..."],
-            disabled=True,
-            key="arp_sel_catalogo_aguardando",
-        )
 
-    if st.button(
-        "🚀 Buscar Atas Vigentes para Adesão",
-        type="primary",
-        disabled=(selecao_arp is None),
-        width="stretch",
-        key="btn_buscar_arp",
-    ):
-        st.session_state["df_adesoes_resultado"] = buscar_atas_para_adesao(
-            selecao_arp, tipo_item_arp, apenas_federal
-        )
+        if st.button(
+            "🚀 Buscar Atas Vigentes para Adesão",
+            type="primary",
+            disabled=(selecao_arp is None),
+            width="stretch",
+            key="btn_buscar_arp",
+        ):
+            st.session_state["df_adesoes_resultado"] = buscar_atas_para_adesao(
+                selecao_arp, tipo_item_arp, apenas_federal
+            )
 
     df_arp_res = st.session_state.get("df_adesoes_resultado")
     if df_arp_res is not None:
