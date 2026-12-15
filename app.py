@@ -1,10 +1,16 @@
-from datetime import date
+from datetime import date, timedelta
 import time
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import streamlit as st
+
+try:
+    import plotly.express as px
+    TEM_PLOTLY = True
+except ImportError:
+    TEM_PLOTLY = False
 
 st.set_page_config(
     page_title="SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA",
@@ -208,7 +214,6 @@ def consultar_detalhe_compra(uasg: str, id_comp: str):
     sessao = criar_sessao_http(max_retries=1)
     avisos = []
 
-    # 1. Itens da contratação específica (Seção 10.6)
     lote_it, status_it, err_it = consultar_paginas(
         sessao,
         "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
@@ -227,7 +232,6 @@ def consultar_detalhe_compra(uasg: str, id_comp: str):
     if err_it:
         avisos.append(f"Itens [{id_comp}]: {err_it}")
 
-    # 2. Resultado homologado / vencedor da contratação específica (Seção 10.7)
     lote_res, status_res, err_res = consultar_paginas(
         sessao,
         "/modulo-contratacoes/3_consultarResultadoItensContratacoes_PNCP_14133",
@@ -266,7 +270,6 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
 
     barra.empty()
 
-    # Trata DataFrame 10.6 (Itens)
     if lista_itens:
         df_i = pd.DataFrame(lista_itens)
         for col in COLUNAS_ITENS_10_6:
@@ -289,7 +292,6 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
     else:
         df_i = pd.DataFrame(columns=COLUNAS_ITENS_10_6)
 
-    # Trata DataFrame 10.7 (Resultados Homologados)
     if lista_resultados:
         df_r = pd.DataFrame(lista_resultados)
         for col in COLUNAS_RESULTADOS_10_7:
@@ -314,6 +316,207 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
 
 
 # ==============================================================================
+# ETAPA 3: BUSCADOR DE ADESÕES — ARPs (MÓDULOS CATMAT/CATSER, ARP E UASG)
+# ==============================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
+    sessao = criar_sessao_http(max_retries=1)
+    termo_limpo = termo.strip().upper()
+
+    if tipo_item == "Material":
+        itens, _, _ = consultar_paginas(
+            sessao,
+            "/modulo-material/4_consultarItemMaterial",
+            {"descricaoItem": termo_limpo, "statusItem": True},
+            tamanho_pagina=100,
+            timeout_leitura=20,
+        )
+        if not itens:
+            return pd.DataFrame()
+        df_cat = pd.DataFrame(itens)
+        if "codigoItem" in df_cat.columns and "descricaoItem" in df_cat.columns:
+            return df_cat[["codigoItem", "descricaoItem"]].dropna().drop_duplicates("codigoItem")
+        return pd.DataFrame()
+
+    # Serviço (CATSER)
+    itens, status, _ = consultar_paginas(
+        sessao,
+        "/modulo-servico/6_consultarItemServico",
+        {"descricaoServico": termo_limpo, "statusServico": True},
+        tamanho_pagina=100,
+        timeout_leitura=20,
+    )
+    if status == 400 and not itens:
+        itens, _, _ = consultar_paginas(
+            sessao,
+            "/modulo-servico/6_consultarItemServico",
+            {"descricaoItem": termo_limpo},
+            tamanho_pagina=100,
+            timeout_leitura=20,
+        )
+    if not itens:
+        return pd.DataFrame()
+
+    df_cat = pd.DataFrame(itens)
+    col_cod = "codigoServico" if "codigoServico" in df_cat.columns else "codigoItem"
+    col_desc = "descricaoServico" if "descricaoServico" in df_cat.columns else "descricaoItem"
+    if col_cod in df_cat.columns and col_desc in df_cat.columns:
+        df_cat = df_cat[[col_cod, col_desc]].dropna().drop_duplicates(col_cod)
+        df_cat.columns = ["codigoItem", "descricaoItem"]
+        return df_cat
+    return pd.DataFrame()
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def obter_info_uasg_e_esfera(codigo_uasg: int) -> dict:
+    info = {"siglaUf": "N/D", "municipio": "", "nomeUasg": str(codigo_uasg), "esfera": ""}
+    sessao = criar_sessao_http(max_retries=1)
+    try:
+        r_uasg = sessao.get(
+            f"{BASE_URL}/modulo-uasg/1_consultarUasg",
+            params={"codigoUasg": str(codigo_uasg), "statusUasg": True},
+            timeout=(6, 12),
+        )
+        if r_uasg.status_code == 200:
+            res_u = r_uasg.json().get("resultado", [])
+            if res_u:
+                u = res_u[0]
+                info["siglaUf"] = u.get("siglaUf", "N/D") or "N/D"
+                info["municipio"] = u.get("nomeMunicipioIbge", "")
+                info["nomeUasg"] = u.get("nomeUasg", str(codigo_uasg))
+                cod_orgao = u.get("codigoOrgao")
+                if cod_orgao:
+                    r_org = sessao.get(
+                        f"{BASE_URL}/modulo-uasg/2_consultarOrgao",
+                        params={"codigoOrgao": cod_orgao, "statusOrgao": True},
+                        timeout=(6, 12),
+                    )
+                    if r_org.status_code == 200:
+                        res_o = r_org.json().get("resultado", [])
+                        if res_o:
+                            info["esfera"] = str(res_o[0].get("esfera", "")).strip().upper()
+    except Exception:
+        pass
+    return info
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def buscar_atas_para_adesao(codigo_item: int, tipo_item: str, apenas_federal: bool = True) -> pd.DataFrame:
+    hoje = date.today()
+    data_min = (hoje - timedelta(days=730)).strftime("%Y-%m-%d")
+    data_max = hoje.strftime("%Y-%m-%d")
+
+    sessao = criar_sessao_http(max_retries=1)
+    itens, _, _ = consultar_paginas(
+        sessao,
+        "/modulo-arp/2_consultarARPItem",
+        {
+            "codigoItem": int(codigo_item),
+            "dataVigenciaInicialMin": data_min,
+            "dataVigenciaInicialMax": data_max,
+        },
+        tamanho_pagina=500,
+        timeout_leitura=30,
+    )
+
+    if not itens:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(itens)
+    if "tipoItem" in df.columns:
+        sigla_tipo = "M" if tipo_item == "Material" else "S"
+        df = df[df["tipoItem"].fillna("").astype(str).str.upper().str.startswith(sigla_tipo)]
+
+    df["dataVigenciaFinal_dt"] = pd.to_datetime(df.get("dataVigenciaFinal"), errors="coerce").dt.date
+    df["maximoAdesao_num"] = pd.to_numeric(df.get("maximoAdesao"), errors="coerce").fillna(0)
+    df["itemExcluido_bool"] = df.get("itemExcluido", False).fillna(False).astype(bool)
+
+    df = df[
+        (~df["itemExcluido_bool"])
+        & (df["maximoAdesao_num"] > 0)
+        & (df["dataVigenciaFinal_dt"] >= hoje)
+    ].copy()
+
+    if df.empty:
+        return pd.DataFrame()
+
+    registros_finais = []
+    total = len(df)
+    barra = st.progress(0, text=f"Verificando saldos de adesão em {total} ata(s) vigente(s)...")
+
+    for idx, (_, row) in enumerate(df.iterrows(), start=1):
+        barra.progress(idx / total, text=f"Checando saldo de carona ({idx}/{total})...")
+        uasg = int(row["codigoUnidadeGerenciadora"])
+        num_ata = str(row["numeroAtaRegistroPreco"])
+        num_item = str(row["numeroItem"])
+
+        meta_uasg = obter_info_uasg_e_esfera(uasg)
+        if apenas_federal and meta_uasg["esfera"] != "F":
+            continue
+
+        # Checa saldo real disponível para carona (Endpoint 11.3)
+        saldo_adesao = float(row["maximoAdesao_num"])
+        try:
+            r_saldo = sessao.get(
+                f"{BASE_URL}/modulo-arp/3_consultarUnidadesItem",
+                params={"numeroAta": num_ata, "unidadeGerenciadora": str(uasg), "numeroItem": num_item},
+                timeout=(6, 12),
+            )
+            if r_saldo.status_code == 200:
+                res_s = r_saldo.json().get("resultado", [])
+                if res_s and res_s[0].get("saldoAdesao") is not None:
+                    saldo_adesao = float(res_s[0]["saldoAdesao"])
+        except Exception:
+            pass
+
+        if saldo_adesao <= 0:
+            continue
+
+        # Busca link oficial da Ata no PNCP (Endpoint 11.1)
+        link_pncp = ""
+        try:
+            r_ata = sessao.get(
+                f"{BASE_URL}/modulo-arp/1_consultarARP",
+                params={
+                    "numeroAtaRegistroPreco": num_ata,
+                    "codigoUnidadeGerenciadora": uasg,
+                    "dataVigenciaInicialMin": data_min,
+                    "dataVigenciaInicialMax": data_max,
+                },
+                timeout=(6, 12),
+            )
+            if r_ata.status_code == 200:
+                res_a = r_ata.json().get("resultado", [])
+                if res_a:
+                    link_pncp = res_a[0].get("linkAtaPNCP") or res_a[0].get("linkCompraPNCP", "")
+        except Exception:
+            pass
+
+        registros_finais.append({
+            "UF": meta_uasg["siglaUf"],
+            "UASG": str(uasg),
+            "Órgão / Unidade Gerenciadora": meta_uasg["nomeUasg"],
+            "Nº Ata": num_ata,
+            "Item": num_item,
+            "Descrição": row.get("descricaoItem", ""),
+            "Valor Unit. (R$)": pd.to_numeric(row.get("valorUnitario"), errors="coerce"),
+            "Saldo Carona": saldo_adesao,
+            "Vigência Até": row["dataVigenciaFinal_dt"].strftime("%d/%m/%Y"),
+            "Fornecedor": row.get("nomeRazaoSocialFornecedor", ""),
+            "Baixar Ata (PNCP)": link_pncp,
+        })
+
+    barra.empty()
+    return pd.DataFrame(registros_finais)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def carregar_geojson_brasil():
+    url_geo = "https://raw.githubusercontent.com/codeforamerica/click_that_hood/master/public/data/brazil-states.geojson"
+    return requests.get(url_geo, timeout=15).json()
+
+
+# ==============================================================================
 # INTERFACE PRINCIPAL
 # ==============================================================================
 st.title(f"📊 SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA (UG {UASG_PADRAO})")
@@ -330,7 +533,10 @@ with st.sidebar:
     if st.button("🔄 Atualizar contratações agora", width="stretch"):
         carregar_contratacoes.clear()
         consultar_detalhe_compra.clear()
+        buscar_catalogo_item.clear()
+        buscar_atas_para_adesao.clear()
         st.session_state.pop("ids_busca_itens", None)
+        st.session_state.pop("df_adesoes_resultado", None)
         st.rerun()
 
 # Carga das Contratações
@@ -363,10 +569,11 @@ if not df_disp.empty:
         lambda v: "🟢 Encerrada" if pd.notna(v) else "🟡 Em andamento"
     )
 
-aba_dispensas, aba_itens, aba_geral = st.tabs([
+aba_dispensas, aba_itens, aba_geral, aba_adesao = st.tabs([
     f"⚡ Dispensas c/ Disputa ({len(df_disp)})",
     "📦 Itens e Vencedores",
     f"🏛️ Todas as Contratações ({len(df)})",
+    "🤝 Adesão (ARPs)",
 ])
 
 # ------------------------------------------------------------------------------
@@ -593,3 +800,130 @@ with aba_geral:
         file_name=f"contratacoes_ug_{UASG_PADRAO}.csv",
         mime="text/csv",
     )
+
+# ------------------------------------------------------------------------------
+# ABA 4: BUSCADOR DE ADESÕES (ATAS DE REGISTRO DE PREÇOS - CARONA)
+# ------------------------------------------------------------------------------
+with aba_adesao:
+    st.subheader("🤝 Buscador de Atas de Registro de Preços para Adesão (Carona)")
+    st.caption(
+        "Pesquise materiais (CATMAT) ou serviços (CATSER) em atas vigentes com saldo real disponível para adesão no PNCP."
+    )
+
+    col_a1, col_a2 = st.columns([1, 3])
+    tipo_item_arp = col_a1.selectbox("Tipo de item:", ["Material", "Serviço"], key="arp_tipo_item")
+    termo_arp = col_a2.text_input(
+        "Nome ou palavra-chave do item (mín. 3 letras):",
+        placeholder="Ex: DERMATOSCOPIO, SERINGA, LUVA, MANUTENCAO...",
+        key="arp_termo_busca",
+    )
+
+    item_arp_escolhido = None
+    if termo_arp and len(termo_arp.strip()) >= 3:
+        with st.spinner("Consultando catálogo oficial CATMAT/CATSER..."):
+            df_cat_arp = buscar_catalogo_item(tipo_item_arp, termo_arp)
+
+        if not df_cat_arp.empty:
+            df_cat_arp["rotulo"] = (
+                df_cat_arp["codigoItem"].astype(str)
+                + " — "
+                + df_cat_arp["descricaoItem"].astype(str).str.slice(0, 120)
+            )
+            sel_cat = st.selectbox(
+                f"Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'} exato ({len(df_cat_arp)} encontrado(s)):",
+                df_cat_arp["rotulo"].tolist(),
+                key="arp_sel_catalogo",
+            )
+            item_arp_escolhido = int(sel_cat.split(" — ")[0])
+        else:
+            st.warning("Nenhum item ativo encontrado no catálogo com essa descrição.")
+
+    apenas_federal = st.checkbox(
+        "Buscar somente atas da esfera federal",
+        value=True,
+        key="arp_apenas_federal",
+    )
+
+    if st.button(
+        "🚀 Buscar Atas Vigentes para Adesão",
+        type="primary",
+        disabled=(item_arp_escolhido is None),
+        width="stretch",
+        key="btn_buscar_arp",
+    ):
+        st.session_state["df_adesoes_resultado"] = buscar_atas_para_adesao(
+            item_arp_escolhido, tipo_item_arp, apenas_federal
+        )
+
+    df_arp_res = st.session_state.get("df_adesoes_resultado")
+    if df_arp_res is not None:
+        if df_arp_res.empty:
+            st.info("Nenhuma ata vigente com saldo disponível para adesão foi encontrada para este item.")
+        else:
+            st.success(f"Encontrada(s) **{len(df_arp_res)}** ata(s) vigente(s) com saldo disponível para adesão.")
+
+            menor_preco = df_arp_res["Valor Unit. (R$)"].min()
+            saldo_total = df_arp_res["Saldo Carona"].sum()
+
+            a1, a2, a3, a4 = st.columns(4)
+            a1.metric("Atas Disponíveis", len(df_arp_res))
+            a2.metric("Estados (UFs)", df_arp_res["UF"].nunique())
+            a3.metric("Menor Valor Unitário", f"R$ {0.0 if pd.isna(menor_preco) else menor_preco:,.2f}")
+            a4.metric("Saldo Total p/ Carona", f"{saldo_total:,.0f}")
+
+            st.divider()
+
+            df_uf = df_arp_res.groupby("UF", as_index=False).agg(
+                Atas=("Nº Ata", "count"),
+                Saldo_Total=("Saldo Carona", "sum"),
+            )
+
+            if TEM_PLOTLY:
+                try:
+                    geojson_br = carregar_geojson_brasil()
+                    fig_arp = px.choropleth(
+                        df_uf,
+                        geojson=geojson_br,
+                        locations="UF",
+                        featureidkey="properties.sigla",
+                        color="Atas",
+                        color_continuous_scale="Tealgrn",
+                        hover_data={"UF": True, "Atas": True, "Saldo_Total": True},
+                        title="Distribuição das Atas por Estado (UF)",
+                    )
+                    fig_arp.update_geos(fitbounds="locations", visible=False)
+                    fig_arp.update_layout(
+                        margin={"r": 0, "t": 40, "l": 0, "b": 0},
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        geo_bgcolor="rgba(0,0,0,0)",
+                    )
+                    st.plotly_chart(fig_arp, width="stretch")
+                except Exception:
+                    st.bar_chart(df_uf.set_index("UF")["Atas"])
+            else:
+                st.bar_chart(df_uf.set_index("UF")["Atas"])
+
+            ufs_disp = ["Todos"] + sorted(df_arp_res["UF"].dropna().unique().tolist())
+            uf_sel = st.selectbox("Filtrar resultados por Estado (UF):", ufs_disp, key="arp_filtro_uf")
+            df_arp_view = df_arp_res if uf_sel == "Todos" else df_arp_res[df_arp_res["UF"] == uf_sel]
+
+            st.dataframe(
+                df_arp_view,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Valor Unit. (R$)": st.column_config.NumberColumn(format="R$ %.2f"),
+                    "Baixar Ata (PNCP)": st.column_config.LinkColumn(
+                        "Ata no PNCP",
+                        display_text="📥 Abrir / Baixar Ata",
+                    ),
+                },
+            )
+
+            csv_arp = df_arp_view.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
+            st.download_button(
+                "📥 Baixar Atas para Adesão (CSV)",
+                data=csv_arp,
+                file_name=f"adesoes_arp_ug_{UASG_PADRAO}.csv",
+                mime="text/csv",
+            )
