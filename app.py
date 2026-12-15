@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date
 import time
 import pandas as pd
 import requests
@@ -93,7 +93,7 @@ def criar_sessao_http(max_retries: int = 1) -> requests.Session:
     estrategia = Retry(
         total=max_retries,
         connect=max_retries,
-        read=0,  # Não trava repetindo requisições lentas de leitura
+        read=0,
         backoff_factor=0.5,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET"],
@@ -102,16 +102,6 @@ def criar_sessao_http(max_retries: int = 1) -> requests.Session:
     sessao.mount("https://", adaptador)
     sessao.mount("http://", adaptador)
     return sessao
-
-
-def fatiar_periodos(inicio: date, fim: date, max_dias: int = 180):
-    janelas = []
-    atual = inicio
-    while atual <= fim:
-        limite = min(atual + timedelta(days=max_dias), fim)
-        janelas.append((atual, limite))
-        atual = limite + timedelta(days=1)
-    return janelas
 
 
 def consultar_paginas(
@@ -322,6 +312,7 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
 
     return df_i, df_r, avisos
 
+
 # ==============================================================================
 # INTERFACE PRINCIPAL
 # ==============================================================================
@@ -338,11 +329,11 @@ with st.sidebar:
 
     if st.button("🔄 Atualizar contratações agora", width="stretch"):
         carregar_contratacoes.clear()
-        carregar_itens_e_resultados.clear()
-        st.session_state["itens_carregados"] = False
+        consultar_detalhe_compra.clear()
+        st.session_state.pop("ids_busca_itens", None)
         st.rerun()
 
-# Carga imediata e leve das Contratações
+# Carga das Contratações
 df, ultima_sync, avisos_cont = carregar_contratacoes(UASG_PADRAO, anos)
 
 if ultima_sync:
@@ -422,7 +413,6 @@ with aba_dispensas:
         )
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # ABA 2: ITENS E EMPRESAS VENCEDORAS (FILTRO PRÉVIO + BUSCA POR IDCOMPRA)
 # ------------------------------------------------------------------------------
 with aba_itens:
@@ -433,7 +423,6 @@ with aba_itens:
 
     col_s1, col_s2, col_s3 = st.columns([1, 1.5, 2.5])
 
-    # 1. Filtro de Ano (a partir da base já carregada)
     anos_disponiveis = sorted(df["anoCompraPncp"].dropna().astype(int).unique().tolist(), reverse=True)
     ano_sel = col_s1.selectbox("Ano da Compra:", ["Todos"] + anos_disponiveis, key="itens_ano_sel")
 
@@ -441,14 +430,12 @@ with aba_itens:
     if ano_sel != "Todos":
         df_pre = df_pre[df_pre["anoCompraPncp"] == ano_sel]
 
-    # 2. Filtro de Modalidade / Tipo (Dispensa, Pregão, Inexigibilidade...)
     modalidades_disp = sorted(df_pre["modalidadeNome"].dropna().unique().tolist())
     mod_sel = col_s2.selectbox("Modalidade / Tipo:", ["Todas"] + modalidades_disp, key="itens_mod_sel")
 
     if mod_sel != "Todas":
         df_pre = df_pre[df_pre["modalidadeNome"] == mod_sel]
 
-    # 3. Filtro de Processo Específico (ou todos do recorte)
     mapa_opcoes_proc = {"📋 Todos os processos deste filtro": None}
     for _, r in df_pre.iterrows():
         proc_txt = r["processo"] if pd.notna(r["processo"]) and str(r["processo"]).strip() else r["numeroControlePNCP"]
@@ -466,7 +453,7 @@ with aba_itens:
     if id_proc_unico:
         ids_alvo = [id_proc_unico]
     else:
-        ids_alvo = df_pre["idCompra"].dropna().astype(str).unique().tolist()
+        ids_alvo = [i for i in df_pre["idCompra"].dropna().astype(str).unique().tolist() if i]
 
     st.info(f"Recorte atual: **{len(ids_alvo)}** contratação(ões) selecionada(s) para consulta.")
 
@@ -483,13 +470,11 @@ with aba_itens:
                     st.warning(av)
 
         mapa_proc = df[["idCompra", "processo", "modalidadeNome", "numeroControlePNCP", "objetoCompra"]].drop_duplicates("idCompra")
-        mapa_proc["idCompra"] = mapa_proc["idCompra"].astype(str)
 
         if not df_itens.empty:
-            df_itens["idCompra"] = df_itens["idCompra"].astype(str)
             df_itens_enriq = df_itens.merge(mapa_proc, on="idCompra", how="left")
 
-            if not df_res.empty and "idCompraItem" in df_itens_enriq.columns and df_itens_enriq["idCompraItem"].notna().any():
+            if not df_res.empty and (df_itens_enriq["idCompraItem"] != "").any():
                 cols_extra_res = [
                     "idCompraItem",
                     "porteFornecedorNome",
@@ -499,7 +484,8 @@ with aba_itens:
                     "nomeRazaoSocialFornecedor",
                     "niFornecedor",
                 ]
-                df_itens_enriq = df_itens_enriq.merge(df_res[cols_extra_res], on="idCompraItem", how="left")
+                df_res_valido = df_res[df_res["idCompraItem"] != ""][cols_extra_res].drop_duplicates("idCompraItem")
+                df_itens_enriq = df_itens_enriq.merge(df_res_valido, on="idCompraItem", how="left")
                 df_itens_enriq["Empresa_Vencedora"] = df_itens_enriq["nomeRazaoSocialFornecedor"].fillna(
                     df_itens_enriq["nomeFornecedor"]
                 )
@@ -580,7 +566,6 @@ with aba_itens:
             )
 
         elif not df_res.empty:
-            df_res["idCompra"] = df_res["idCompra"].astype(str)
             df_res_enriq = df_res.merge(mapa_proc, on="idCompra", how="left")
             st.dataframe(df_res_enriq, width="stretch", hide_index=True)
 
