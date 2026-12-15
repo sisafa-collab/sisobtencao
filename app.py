@@ -461,81 +461,76 @@ def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
     sessao = criar_sessao_http()
     registros = []
 
-    if tipo_item == "Material":
-        params_mat = (
-            {"codigoItem": int(termo_limpo), "statusItem": True}
-            if eh_codigo
-            else {"descricaoItem": termo_limpo, "statusItem": True}
-        )
-        lote, status, _ = consultar_paginas(
-            sessao,
-            "/modulo-material/4_consultarItemMaterial",
-            params_mat,
-            tamanho_pagina=100,
-        )
-        if status == 200 and lote:
-            registros.extend(lote)
+    try:
+        if tipo_item == "Material":
+            params_mat = {"pagina": 1, "tamanhoPagina": 100, "statusItem": True}
+            if eh_codigo:
+                params_mat["codigoItem"] = int(termo_limpo)
+            else:
+                params_mat["descricaoItem"] = termo_limpo
 
-        # Fallback por radical via PDM (resolve prefixos como "DERMA")
-        if not registros and not eh_codigo:
-            pdms, status_pdm, _ = consultar_paginas(
-                sessao,
-                "/modulo-material/3_consultarPdmMaterial",
-                {"nomePdm": termo_limpo, "statusPdm": True},
-                tamanho_pagina=20,
+            resp = sessao.get(
+                f"{BASE_URL}/modulo-material/4_consultarItemMaterial",
+                params=params_mat,
+                headers={"accept": "*/*"},
+                timeout=(6, 12),
             )
-            if status_pdm == 200 and pdms:
-                for pdm in pdms[:5]:
-                    cod_pdm = pdm.get("codigoPdm")
-                    if cod_pdm:
-                        itens_pdm, _, _ = consultar_paginas(
-                            sessao,
-                            "/modulo-material/4_consultarItemMaterial",
-                            {"codigoPdm": int(cod_pdm), "statusItem": True},
-                            tamanho_pagina=50,
-                        )
-                        registros.extend(itens_pdm)
-                        if len(registros) >= 100:
-                            break
-    else:
-        # Busca no catálogo de Serviços (CATSER) — API retorna codigoServico e nomeServico
-        params_serv = (
-            {"codigoServico": int(termo_limpo), "statusServico": True}
-            if eh_codigo
-            else {"descricaoServico": termo_limpo, "statusServico": True}
-        )
-        lote, status, _ = consultar_paginas(
-            sessao,
-            "/modulo-servico/6_consultarItemServico",
-            params_serv,
-            tamanho_pagina=100,
-        )
-        if status == 400 and not lote:
-            params_serv_fallback = (
-                {"codigoServico": int(termo_limpo)}
-                if eh_codigo
-                else {"descricaoServico": termo_limpo}
+            if resp.status_code == 200:
+                registros = resp.json().get("resultado", []) or []
+
+            # Fallback por nome do PDM caso a descrição direta não retorne nada
+            if not registros and not eh_codigo:
+                resp_pdm = sessao.get(
+                    f"{BASE_URL}/modulo-material/3_consultarPdmMaterial",
+                    params={"pagina": 1, "tamanhoPagina": 10, "nomePdm": termo_limpo, "statusPdm": True},
+                    headers={"accept": "*/*"},
+                    timeout=(6, 12),
+                )
+                if resp_pdm.status_code == 200:
+                    pdms = resp_pdm.json().get("resultado", []) or []
+                    for pdm in pdms[:3]:
+                        cod_pdm = pdm.get("codigoPdm")
+                        if cod_pdm:
+                            r_it = sessao.get(
+                                f"{BASE_URL}/modulo-material/4_consultarItemMaterial",
+                                params={"pagina": 1, "tamanhoPagina": 50, "codigoPdm": int(cod_pdm), "statusItem": True},
+                                headers={"accept": "*/*"},
+                                timeout=(6, 12),
+                            )
+                            if r_it.status_code == 200:
+                                registros.extend(r_it.json().get("resultado", []) or [])
+        else:
+            params_serv = {"pagina": 1, "tamanhoPagina": 100, "statusServico": True}
+            if eh_codigo:
+                params_serv["codigoServico"] = int(termo_limpo)
+            else:
+                params_serv["descricaoServico"] = termo_limpo
+
+            resp = sessao.get(
+                f"{BASE_URL}/modulo-servico/6_consultarItemServico",
+                params=params_serv,
+                headers={"accept": "*/*"},
+                timeout=(6, 12),
             )
-            lote, status, _ = consultar_paginas(
-                sessao,
-                "/modulo-servico/6_consultarItemServico",
-                params_serv_fallback,
-                tamanho_pagina=100,
-            )
-        if status == 200 and lote:
-            registros.extend(lote)
+            if resp.status_code == 400:
+                params_serv.pop("statusServico", None)
+                resp = sessao.get(
+                    f"{BASE_URL}/modulo-servico/6_consultarItemServico",
+                    params=params_serv,
+                    headers={"accept": "*/*"},
+                    timeout=(6, 12),
+                )
+            if resp.status_code == 200:
+                registros = resp.json().get("resultado", []) or []
+    except requests.exceptions.RequestException:
+        return pd.DataFrame(columns=["codigoItem", "descricaoItem"])
 
     if not registros:
         return pd.DataFrame(columns=["codigoItem", "descricaoItem"])
 
     df_cat = pd.DataFrame(registros)
-    col_cod = next(
-        (c for c in ("codigoItem", "codigoServico") if c in df_cat.columns), None
-    )
-    col_desc = next(
-        (c for c in ("descricaoItem", "nomeServico", "descricaoServico") if c in df_cat.columns),
-        None,
-    )
+    col_cod = next((c for c in ("codigoItem", "codigoServico") if c in df_cat.columns), None)
+    col_desc = next((c for c in ("descricaoItem", "nomeServico", "descricaoServico") if c in df_cat.columns), None)
 
     if not col_cod or not col_desc:
         return pd.DataFrame(columns=["codigoItem", "descricaoItem"])
@@ -545,6 +540,8 @@ def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
     df_cat["codigoItem"] = pd.to_numeric(df_cat["codigoItem"], errors="coerce")
     df_cat = df_cat.dropna(subset=["codigoItem"]).copy()
     df_cat["codigoItem"] = df_cat["codigoItem"].astype(int)
+    df_cat["descricaoItem"] = df_cat["descricaoItem"].astype(str).str.strip()
+    df_cat = df_cat.drop_duplicates(subset=["descricaoItem"])
     return df_cat.head(100).reset_index(drop=True)
 
 
@@ -1039,35 +1036,33 @@ with aba_adesao:
         termo_arp_limpo = termo_arp.strip() if termo_arp else ""
 
         if len(termo_arp_limpo) >= 3 or termo_arp_limpo.isdigit():
-            with st.spinner(f"Consultando catálogo oficial {catalogo_nome} e PNCP..."):
+            with st.spinner(f"Consultando catálogo oficial {catalogo_nome}..."):
                 df_cat_arp = buscar_catalogo_item(tipo_item_arp, termo_arp_limpo)
 
             if not df_cat_arp.empty:
-                df_cat_arp["rotulo"] = (
-                    df_cat_arp["codigoItem"].astype(str)
-                    + " — "
-                    + df_cat_arp["descricaoItem"].astype(str).str.slice(0, 120)
+                mapa_desc_codigo = dict(
+                    zip(df_cat_arp["descricaoItem"], df_cat_arp["codigoItem"])
                 )
                 sel_cat = st.selectbox(
-                    f"3️⃣ Selecione o {tipo_item_arp.lower()} no catálogo {catalogo_nome} ({len(df_cat_arp)} encontrado(s)):",
-                    df_cat_arp["rotulo"].tolist(),
+                    f"3️⃣ Selecione o {tipo_item_arp.lower()} ({len(df_cat_arp)} encontrado(s)):",
+                    list(mapa_desc_codigo.keys()),
                     key="arp_sel_catalogo",
                 )
-                selecao_arp = {"origem": "CATALOGO", "codigo": int(sel_cat.split(" — ")[0])}
+                selecao_arp = {"origem": "CATALOGO", "codigo": int(mapa_desc_codigo[sel_cat])}
             else:
                 st.selectbox(
-                    f"3️⃣ Selecione o {tipo_item_arp.lower()} no catálogo {catalogo_nome}:",
+                    f"3️⃣ Selecione o {tipo_item_arp.lower()}:",
                     [f"Busca direta no PNCP pelo termo: '{termo_arp_limpo}'"],
                     disabled=True,
                     key="arp_sel_catalogo_pncp",
                 )
                 st.info(
-                    f"Nenhum código exato no {catalogo_nome} para '{termo_arp_limpo}'. Ao clicar no botão abaixo, a busca será feita diretamente nas atas vigentes do PNCP."
+                    f"Nenhum item exato no {catalogo_nome} para '{termo_arp_limpo}'. Ao clicar no botão abaixo, a busca será feita diretamente nas atas vigentes do PNCP."
                 )
                 selecao_arp = {"origem": "PNCP_TERMO", "termo": termo_arp_limpo}
         else:
             st.selectbox(
-                f"3️⃣ Selecione o {tipo_item_arp.lower()} no catálogo {catalogo_nome}:",
+                f"3️⃣ Selecione o {tipo_item_arp.lower()}:",
                 [f"Digite ao menos 3 letras (ou o código {catalogo_nome}) acima e pressione Enter..."],
                 disabled=True,
                 key="arp_sel_catalogo_aguardando",
