@@ -12,12 +12,19 @@ try:
 except ImportError:
     TEM_PLOTLY = False
 
+try:
+    from streamlit_searchbox import st_searchbox
+    TEM_SEARCHBOX = True
+except ImportError:
+    TEM_SEARCHBOX = False
+
 st.set_page_config(
     page_title="SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA",
     layout="wide",
 )
 
 BASE_URL = "https://dadosabertos.compras.gov.br"
+PNCP_SEARCH_URL = "https://pncp.gov.br/api/search/"
 UASG_PADRAO = "787700"
 
 MODALIDADES_PNCP = {
@@ -316,221 +323,8 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
 
 
 # ==============================================================================
-# ETAPA 3: BUSCADOR DE ADESÕES — ARPs (MÓDULOS CATMAT/CATSER, ARP E UASG)
+# ETAPA 3: BUSCADOR DE ADESÕES — ARPs (MÓDULOS CATMAT/CATSER, ARP, UASG E PNCP)
 # ==============================================================================
-@st.cache_data(ttl=3600, show_spinner=False)
-def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
-    sessao = criar_sessao_http(max_retries=1)
-    termo_limpo = termo.strip().upper()
-
-    if tipo_item == "Material":
-        itens, _, _ = consultar_paginas(
-            sessao,
-            "/modulo-material/4_consultarItemMaterial",
-            {"descricaoItem": termo_limpo, "statusItem": True},
-            tamanho_pagina=100,
-            timeout_leitura=20,
-        )
-        if not itens:
-            return pd.DataFrame()
-        df_cat = pd.DataFrame(itens)
-        if "codigoItem" in df_cat.columns and "descricaoItem" in df_cat.columns:
-            return df_cat[["codigoItem", "descricaoItem"]].dropna().drop_duplicates("codigoItem")
-        return pd.DataFrame()
-
-    # Serviço (CATSER)
-    itens, status, _ = consultar_paginas(
-        sessao,
-        "/modulo-servico/6_consultarItemServico",
-        {"descricaoServico": termo_limpo, "statusServico": True},
-        tamanho_pagina=100,
-        timeout_leitura=20,
-    )
-    if status == 400 and not itens:
-        itens, _, _ = consultar_paginas(
-            sessao,
-            "/modulo-servico/6_consultarItemServico",
-            {"descricaoItem": termo_limpo},
-            tamanho_pagina=100,
-            timeout_leitura=20,
-        )
-    if not itens:
-        return pd.DataFrame()
-
-    df_cat = pd.DataFrame(itens)
-    col_cod = "codigoServico" if "codigoServico" in df_cat.columns else "codigoItem"
-    col_desc = "descricaoServico" if "descricaoServico" in df_cat.columns else "descricaoItem"
-    if col_cod in df_cat.columns and col_desc in df_cat.columns:
-        df_cat = df_cat[[col_cod, col_desc]].dropna().drop_duplicates(col_cod)
-        df_cat.columns = ["codigoItem", "descricaoItem"]
-        return df_cat
-    return pd.DataFrame()
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def obter_info_uasg_e_esfera(codigo_uasg: int) -> dict:
-    info = {"siglaUf": "N/D", "municipio": "", "nomeUasg": str(codigo_uasg), "esfera": ""}
-    sessao = criar_sessao_http(max_retries=1)
-    try:
-        r_uasg = sessao.get(
-            f"{BASE_URL}/modulo-uasg/1_consultarUasg",
-            params={"codigoUasg": str(codigo_uasg), "statusUasg": True},
-            timeout=(6, 12),
-        )
-        if r_uasg.status_code == 200:
-            res_u = r_uasg.json().get("resultado", [])
-            if res_u:
-                u = res_u[0]
-                info["siglaUf"] = u.get("siglaUf", "N/D") or "N/D"
-                info["municipio"] = u.get("nomeMunicipioIbge", "")
-                info["nomeUasg"] = u.get("nomeUasg", str(codigo_uasg))
-                cod_orgao = u.get("codigoOrgao")
-                if cod_orgao:
-                    r_org = sessao.get(
-                        f"{BASE_URL}/modulo-uasg/2_consultarOrgao",
-                        params={"codigoOrgao": cod_orgao, "statusOrgao": True},
-                        timeout=(6, 12),
-                    )
-                    if r_org.status_code == 200:
-                        res_o = r_org.json().get("resultado", [])
-                        if res_o:
-                            info["esfera"] = str(res_o[0].get("esfera", "")).strip().upper()
-    except Exception:
-        pass
-    return info
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def buscar_atas_para_adesao(codigo_item: int, tipo_item: str, apenas_federal: bool = True) -> pd.DataFrame:
-    hoje = date.today()
-    data_min = (hoje - timedelta(days=730)).strftime("%Y-%m-%d")
-    data_max = hoje.strftime("%Y-%m-%d")
-
-    sessao = criar_sessao_http(max_retries=1)
-    itens, _, _ = consultar_paginas(
-        sessao,
-        "/modulo-arp/2_consultarARPItem",
-        {
-            "codigoItem": int(codigo_item),
-            "dataVigenciaInicialMin": data_min,
-            "dataVigenciaInicialMax": data_max,
-        },
-        tamanho_pagina=500,
-        timeout_leitura=30,
-    )
-
-    if not itens:
-        return pd.DataFrame()
-
-    df = pd.DataFrame(itens)
-    if "tipoItem" in df.columns:
-        sigla_tipo = "M" if tipo_item == "Material" else "S"
-        df = df[df["tipoItem"].fillna("").astype(str).str.upper().str.startswith(sigla_tipo)]
-
-    df["dataVigenciaFinal_dt"] = pd.to_datetime(df.get("dataVigenciaFinal"), errors="coerce").dt.date
-    df["maximoAdesao_num"] = pd.to_numeric(df.get("maximoAdesao"), errors="coerce").fillna(0)
-    df["itemExcluido_bool"] = df.get("itemExcluido", False).fillna(False).astype(bool)
-
-    df = df[
-        (~df["itemExcluido_bool"])
-        & (df["maximoAdesao_num"] > 0)
-        & (df["dataVigenciaFinal_dt"] >= hoje)
-    ].copy()
-
-    if df.empty:
-        return pd.DataFrame()
-
-    registros_finais = []
-    total = len(df)
-    barra = st.progress(0, text=f"Verificando saldos de adesão em {total} ata(s) vigente(s)...")
-
-    for idx, (_, row) in enumerate(df.iterrows(), start=1):
-        barra.progress(idx / total, text=f"Checando saldo de carona ({idx}/{total})...")
-        uasg = int(row["codigoUnidadeGerenciadora"])
-        num_ata = str(row["numeroAtaRegistroPreco"])
-        num_item = str(row["numeroItem"])
-
-        meta_uasg = obter_info_uasg_e_esfera(uasg)
-        if apenas_federal and meta_uasg["esfera"] != "F":
-            continue
-
-        # Checa saldo real disponível para carona (Endpoint 11.3)
-        saldo_adesao = float(row["maximoAdesao_num"])
-        try:
-            r_saldo = sessao.get(
-                f"{BASE_URL}/modulo-arp/3_consultarUnidadesItem",
-                params={"numeroAta": num_ata, "unidadeGerenciadora": str(uasg), "numeroItem": num_item},
-                timeout=(6, 12),
-            )
-            if r_saldo.status_code == 200:
-                res_s = r_saldo.json().get("resultado", [])
-                if res_s and res_s[0].get("saldoAdesao") is not None:
-                    saldo_adesao = float(res_s[0]["saldoAdesao"])
-        except Exception:
-            pass
-
-        if saldo_adesao <= 0:
-            continue
-
-        # Busca link oficial da Ata no PNCP (Endpoint 11.1)
-        link_pncp = ""
-        try:
-            r_ata = sessao.get(
-                f"{BASE_URL}/modulo-arp/1_consultarARP",
-                params={
-                    "numeroAtaRegistroPreco": num_ata,
-                    "codigoUnidadeGerenciadora": uasg,
-                    "dataVigenciaInicialMin": data_min,
-                    "dataVigenciaInicialMax": data_max,
-                },
-                timeout=(6, 12),
-            )
-            if r_ata.status_code == 200:
-                res_a = r_ata.json().get("resultado", [])
-                if res_a:
-                    link_pncp = res_a[0].get("linkAtaPNCP") or res_a[0].get("linkCompraPNCP", "")
-        except Exception:
-            pass
-
-        registros_finais.append({
-            "UF": meta_uasg["siglaUf"],
-            "UASG": str(uasg),
-            "Órgão / Unidade Gerenciadora": meta_uasg["nomeUasg"],
-            "Nº Ata": num_ata,
-            "Item": num_item,
-            "Descrição": row.get("descricaoItem", ""),
-            "Valor Unit. (R$)": pd.to_numeric(row.get("valorUnitario"), errors="coerce"),
-            "Saldo Carona": saldo_adesao,
-            "Vigência Até": row["dataVigenciaFinal_dt"].strftime("%d/%m/%Y"),
-            "Fornecedor": row.get("nomeRazaoSocialFornecedor", ""),
-            "Baixar Ata (PNCP)": link_pncp,
-        })
-
-    barra.empty()
-    return pd.DataFrame(registros_finais)
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def carregar_geojson_brasil():
-    url_geo = "https://raw.githubusercontent.com/codeforamerica/click_that_hood/master/public/data/brazil-states.geojson"
-    return requests.get(url_geo, timeout=15).json()
-
-
-try:
-    import plotly.express as px
-    TEM_PLOTLY = True
-except ImportError:
-    TEM_PLOTLY = False
-
-try:
-    from streamlit_searchbox import st_searchbox
-    TEM_SEARCHBOX = True
-except ImportError:
-    TEM_SEARCHBOX = False
-
-PNCP_SEARCH_URL = "https://pncp.gov.br/api/search/"
-
-
 @st.cache_data(ttl=86400, show_spinner=False)
 def carregar_geojson_brasil() -> dict:
     url = "https://raw.githubusercontent.com/codeforamerica/click_that_hood/master/public/data/brazil-states.geojson"
@@ -691,6 +485,13 @@ def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
             {"descricaoServico": termo_limpo, "statusServico": True},
             tamanho_pagina=100,
         )
+        if status == 400 and not lote:
+            lote, status, _ = consultar_paginas(
+                sessao,
+                "/modulo-servico/6_consultarItemServico",
+                {"descricaoServico": termo_limpo},
+                tamanho_pagina=100,
+            )
         if status == 200 and lote:
             registros.extend(lote)
 
@@ -706,7 +507,9 @@ def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
 
     df_cat = df_cat[[col_cod, col_desc]].dropna().drop_duplicates(subset=[col_cod])
     df_cat.columns = ["codigoItem", "descricaoItem"]
-    df_cat["codigoItem"] = pd.to_numeric(df_cat["codigoItem"], errors="coerce").dropna().astype(int)
+    df_cat["codigoItem"] = pd.to_numeric(df_cat["codigoItem"], errors="coerce")
+    df_cat = df_cat.dropna(subset=["codigoItem"]).copy()
+    df_cat["codigoItem"] = df_cat["codigoItem"].astype(int)
     return df_cat.head(100).reset_index(drop=True)
 
 
@@ -769,7 +572,7 @@ def buscar_sugestoes_autocomplete(
         uf = str(it.get("uf") or "").strip()
         desc = str(it.get("description") or "").strip()
         rotulo = f"📄 [PNCP] {titulo} — {orgao[:45]} ({uf}) | {desc[:65]}"
-        opcoes.append((rotulo, {"origem": "PNCP", "termo": termo_limpo, "item_pncp": it}))
+        opcoes.append((rotulo, {"origem": "PNCP", "termo": termo_limpo}))
 
     # Opção curinga para pesquisar o radical digitado diretamente no PNCP
     opcoes.append(
@@ -818,7 +621,6 @@ def _montar_df_pncp_textual(termo: str, apenas_federal: bool) -> pd.DataFrame:
 
 @st.cache_data(ttl=1800, show_spinner="Buscando atas vigentes e verificando saldo para carona...")
 def buscar_atas_para_adesao(selecao, tipo_item: str, apenas_federal: bool = True) -> pd.DataFrame:
-    # Suporta tanto int (código CATMAT/CATSER) quanto dict vindo do autocomplete
     if isinstance(selecao, dict):
         origem = selecao.get("origem")
         if origem in ("PNCP", "PNCP_TERMO"):
@@ -828,7 +630,7 @@ def buscar_atas_para_adesao(selecao, tipo_item: str, apenas_federal: bool = True
         codigo_item = int(selecao)
 
     hoje = date.today()
-    dt_min = (hoje - timedelta(days=365)).strftime("%Y-%m-%d")
+    dt_min = (hoje - timedelta(days=730)).strftime("%Y-%m-%d")
     dt_max = hoje.strftime("%Y-%m-%d")
 
     sessao = criar_sessao_http()
