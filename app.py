@@ -325,6 +325,12 @@ def carregar_itens_por_compras(uasg: str, ids_compra: tuple[str, ...]):
 # ==============================================================================
 # ETAPA 3: BUSCADOR DE ADESÕES — ARPs (MÓDULOS CATMAT/CATSER, ARP, UASG E PNCP)
 # ==============================================================================
+def limpar_busca_arp():
+    for chave in ("arp_termo_busca", "arp_sel_catalogo", "df_adesoes_resultado"):
+        if chave in st.session_state:
+            del st.session_state[chave]
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def carregar_geojson_brasil() -> dict:
     url = "https://raw.githubusercontent.com/codeforamerica/click_that_hood/master/public/data/brazil-states.geojson"
@@ -395,9 +401,18 @@ def consultar_link_ata_pncp(numero_ata: str, uasg_gerenciadora: str) -> str:
         if resp.status_code == 200:
             res = resp.json().get("resultado", [])
             if res:
-                link = res[0].get("linkAtaPNCP") or res[0].get("linkCompraPNCP")
+                ata = res[0]
+                link = ata.get("linkAtaPNCP") or ata.get("linkCompraPNCP")
                 if link:
                     return str(link)
+                ctrl = str(ata.get("numeroControlePncpAta") or "").strip()
+                if "-" in ctrl and "/" in ctrl:
+                    partes, ano = ctrl.split("/", 1)
+                    segs = partes.split("-")
+                    if len(segs) >= 3:
+                        cnpj = segs[0]
+                        seq = segs[-1].lstrip("0") or "0"
+                        return f"https://pncp.gov.br/app/atas/{cnpj}/{ano}/{seq}"
     except requests.exceptions.RequestException:
         pass
     return f"https://pncp.gov.br/app/atas?q={requests.utils.quote(str(numero_ata))}"
@@ -439,25 +454,30 @@ def consultar_saldo_carona(
 @st.cache_data(ttl=3600, show_spinner=False)
 def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
     termo_limpo = str(termo).strip().upper()
-    if len(termo_limpo) < 3:
+    eh_codigo = termo_limpo.isdigit()
+    if not eh_codigo and len(termo_limpo) < 3:
         return pd.DataFrame(columns=["codigoItem", "descricaoItem"])
 
     sessao = criar_sessao_http()
     registros = []
 
     if tipo_item == "Material":
-        # 1) Busca direta por descrição no CATMAT
+        params_mat = (
+            {"codigoItem": int(termo_limpo), "statusItem": True}
+            if eh_codigo
+            else {"descricaoItem": termo_limpo, "statusItem": True}
+        )
         lote, status, _ = consultar_paginas(
             sessao,
             "/modulo-material/4_consultarItemMaterial",
-            {"descricaoItem": termo_limpo, "statusItem": True},
+            params_mat,
             tamanho_pagina=100,
         )
         if status == 200 and lote:
             registros.extend(lote)
 
-        # 2) Fallback por radical via PDM (resolve prefixos como "DERMA")
-        if not registros:
+        # Fallback por radical via PDM (resolve prefixos como "DERMA")
+        if not registros and not eh_codigo:
             pdms, status_pdm, _ = consultar_paginas(
                 sessao,
                 "/modulo-material/3_consultarPdmMaterial",
@@ -478,18 +498,28 @@ def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
                         if len(registros) >= 100:
                             break
     else:
-        # Busca no catálogo de Serviços (CATSER)
+        # Busca no catálogo de Serviços (CATSER) — API retorna codigoServico e nomeServico
+        params_serv = (
+            {"codigoServico": int(termo_limpo), "statusServico": True}
+            if eh_codigo
+            else {"descricaoServico": termo_limpo, "statusServico": True}
+        )
         lote, status, _ = consultar_paginas(
             sessao,
             "/modulo-servico/6_consultarItemServico",
-            {"descricaoServico": termo_limpo, "statusServico": True},
+            params_serv,
             tamanho_pagina=100,
         )
         if status == 400 and not lote:
+            params_serv_fallback = (
+                {"codigoServico": int(termo_limpo)}
+                if eh_codigo
+                else {"descricaoServico": termo_limpo}
+            )
             lote, status, _ = consultar_paginas(
                 sessao,
                 "/modulo-servico/6_consultarItemServico",
-                {"descricaoServico": termo_limpo},
+                params_serv_fallback,
                 tamanho_pagina=100,
             )
         if status == 200 and lote:
@@ -499,10 +529,15 @@ def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
         return pd.DataFrame(columns=["codigoItem", "descricaoItem"])
 
     df_cat = pd.DataFrame(registros)
-    col_cod = "codigoItem" if "codigoItem" in df_cat.columns else "codigoServico"
-    col_desc = "descricaoItem" if "descricaoItem" in df_cat.columns else "descricaoServico"
+    col_cod = next(
+        (c for c in ("codigoItem", "codigoServico") if c in df_cat.columns), None
+    )
+    col_desc = next(
+        (c for c in ("descricaoItem", "nomeServico", "descricaoServico") if c in df_cat.columns),
+        None,
+    )
 
-    if col_cod not in df_cat.columns or col_desc not in df_cat.columns:
+    if not col_cod or not col_desc:
         return pd.DataFrame(columns=["codigoItem", "descricaoItem"])
 
     df_cat = df_cat[[col_cod, col_desc]].dropna().drop_duplicates(subset=[col_cod])
@@ -516,7 +551,7 @@ def buscar_catalogo_item(tipo_item: str, termo: str) -> pd.DataFrame:
 @st.cache_data(ttl=900, show_spinner=False)
 def consultar_pncp_search_atas(termo: str, apenas_federal: bool = True, tam_pagina: int = 30) -> list[dict]:
     termo_limpo = str(termo).strip()
-    if len(termo_limpo) < 3:
+    if len(termo_limpo) < 3 and not termo_limpo.isdigit():
         return []
 
     params = {
@@ -545,52 +580,19 @@ def consultar_pncp_search_atas(termo: str, apenas_federal: bool = True, tam_pagi
     return []
 
 
-def buscar_sugestoes_autocomplete(
-    termo: str, tipo_item: str = "Material", apenas_federal: bool = True
-) -> list[tuple[str, dict]]:
-    """Alimenta o st_searchbox em tempo real enquanto o usuário digita."""
-    termo_limpo = str(termo or "").strip()
-    if len(termo_limpo) < 3:
-        return []
-
-    opcoes: list[tuple[str, dict]] = []
-
-    # 1. Sugestões oficiais CATMAT / CATSER (incluindo busca por radical via PDM)
-    df_cat = buscar_catalogo_item(tipo_item, termo_limpo)
-    prefixo_cat = "CATMAT" if tipo_item == "Material" else "CATSER"
-    for _, row in df_cat.head(15).iterrows():
-        cod = int(row["codigoItem"])
-        desc = str(row["descricaoItem"]).strip()
-        rotulo = f"📦 [{prefixo_cat} {cod}] {desc[:110]}"
-        opcoes.append((rotulo, {"origem": "CATALOGO", "codigo": cod, "descricao": desc}))
-
-    # 2. Sugestões diretas das Atas Vigentes no PNCP (busca textual parcial em tempo real)
-    itens_pncp = consultar_pncp_search_atas(termo_limpo, apenas_federal=apenas_federal, tam_pagina=15)
-    for it in itens_pncp:
-        titulo = str(it.get("title") or it.get("numero_ata") or "Ata PNCP").strip()
-        orgao = str(it.get("orgao_nome") or it.get("unidade_nome") or "").strip()
-        uf = str(it.get("uf") or "").strip()
-        desc = str(it.get("description") or "").strip()
-        rotulo = f"📄 [PNCP] {titulo} — {orgao[:45]} ({uf}) | {desc[:65]}"
-        opcoes.append((rotulo, {"origem": "PNCP", "termo": termo_limpo}))
-
-    # Opção curinga para pesquisar o radical digitado diretamente no PNCP
-    opcoes.append(
-        (
-            f"🔎 Buscar todas as atas vigentes no PNCP com '{termo_limpo}'",
-            {"origem": "PNCP_TERMO", "termo": termo_limpo},
-        )
-    )
-    return opcoes
-
-
 def _montar_df_pncp_textual(termo: str, apenas_federal: bool) -> pd.DataFrame:
     itens_pncp = consultar_pncp_search_atas(termo, apenas_federal=apenas_federal, tam_pagina=50)
     linhas = []
     for it in itens_pncp:
         num_controle = str(it.get("numero_controle_pncp") or "")
         item_url = str(it.get("item_url") or "")
-        if item_url.startswith("/"):
+        cnpj = str(it.get("orgao_cnpj") or "").strip()
+        ano = str(it.get("ano") or "").strip()
+        seq = str(it.get("numero_sequencial") or "").strip()
+
+        if cnpj and ano and seq:
+            link_pncp = f"https://pncp.gov.br/app/atas/{cnpj}/{ano}/{seq}"
+        elif item_url.startswith("/"):
             link_pncp = f"https://pncp.gov.br{item_url}"
         elif num_controle:
             link_pncp = f"https://pncp.gov.br/app/atas?q={requests.utils.quote(num_controle)}"
@@ -1000,11 +1002,22 @@ with aba_geral:
 with aba_adesao:
     st.subheader("🤝 Encontrar Atas de Registro de Preços para carona")
     st.caption(
-        "Digite ao menos 3 letras (ex: DERMA, SERINGA, LUVA) para ver sugestões em tempo real no catálogo CATMAT/CATSER e no PNCP."
+        "1º) Escolha Material ou Serviço. 2º) Digite uma palavra-chave (mín. 3 letras) ou o código CATMAT/CATSER para carregar a lista."
     )
 
     col_a1, col_a2 = st.columns([1, 3])
-    tipo_item_arp = col_a1.selectbox("Tipo de item:", ["Material", "Serviço"], key="arp_tipo_item")
+    tipo_item_arp = col_a1.selectbox(
+        "1️⃣ Tipo de item:",
+        ["Material", "Serviço"],
+        key="arp_tipo_item",
+        on_change=limpar_busca_arp,
+    )
+
+    termo_arp = col_a2.text_input(
+        f"2️⃣ Nome, palavra-chave ou código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'}:",
+        placeholder="Ex: SERINGA, LUVA, DERMA, LIMPEZA, VIGILANCIA...",
+        key="arp_termo_busca",
+    )
 
     apenas_federal = st.checkbox(
         "Buscar somente atas da esfera federal",
@@ -1013,43 +1026,42 @@ with aba_adesao:
     )
 
     selecao_arp = None
+    termo_arp_limpo = termo_arp.strip() if termo_arp else ""
 
-    with col_a2:
-        if TEM_SEARCHBOX:
-            st.markdown("<small>Nome ou palavra-chave do item (mín. 3 letras):</small>", unsafe_allow_html=True)
-            selecao_arp = st_searchbox(
-                search_function=lambda t: buscar_sugestoes_autocomplete(t, tipo_item_arp, apenas_federal),
-                placeholder="Digite para sugerir (ex: DERMA, SERINGA, MANUTENCAO...)",
-                key="arp_searchbox_dinamico",
-                clear_on_submit=False,
+    if len(termo_arp_limpo) >= 3 or termo_arp_limpo.isdigit():
+        with st.spinner("Consultando catálogo oficial CATMAT/CATSER e PNCP..."):
+            df_cat_arp = buscar_catalogo_item(tipo_item_arp, termo_arp_limpo)
+
+        if not df_cat_arp.empty:
+            df_cat_arp["rotulo"] = (
+                df_cat_arp["codigoItem"].astype(str)
+                + " — "
+                + df_cat_arp["descricaoItem"].astype(str).str.slice(0, 120)
             )
+            sel_cat = st.selectbox(
+                f"3️⃣ Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'} ({len(df_cat_arp)} encontrado(s)):",
+                df_cat_arp["rotulo"].tolist(),
+                key="arp_sel_catalogo",
+            )
+            selecao_arp = {"origem": "CATALOGO", "codigo": int(sel_cat.split(" — ")[0])}
         else:
-            termo_arp = st.text_input(
-                "Nome ou palavra-chave do item (mín. 3 letras):",
-                placeholder="Ex: DERMA, SERINGA, LUVA, MANUTENCAO...",
-                key="arp_termo_busca",
+            st.selectbox(
+                f"3️⃣ Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'}:",
+                [f"Busca direta no PNCP pelo termo: '{termo_arp_limpo}'"],
+                disabled=True,
+                key="arp_sel_catalogo_pncp",
             )
-            if termo_arp and len(termo_arp.strip()) >= 3:
-                with st.spinner("Consultando catálogo oficial CATMAT/CATSER e PNCP..."):
-                    df_cat_arp = buscar_catalogo_item(tipo_item_arp, termo_arp)
-
-                if not df_cat_arp.empty:
-                    df_cat_arp["rotulo"] = (
-                        df_cat_arp["codigoItem"].astype(str)
-                        + " — "
-                        + df_cat_arp["descricaoItem"].astype(str).str.slice(0, 120)
-                    )
-                    sel_cat = st.selectbox(
-                        f"Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'} ({len(df_cat_arp)} encontrado(s)):",
-                        df_cat_arp["rotulo"].tolist(),
-                        key="arp_sel_catalogo",
-                    )
-                    selecao_arp = {"origem": "CATALOGO", "codigo": int(sel_cat.split(" — ")[0])}
-                else:
-                    st.info(
-                        f"Nenhum código exato no catálogo para '{termo_arp.strip()}'. A busca será feita diretamente nas atas vigentes do PNCP."
-                    )
-                    selecao_arp = {"origem": "PNCP_TERMO", "termo": termo_arp.strip()}
+            st.info(
+                f"Nenhum código exato no catálogo para '{termo_arp_limpo}'. Ao clicar no botão abaixo, a busca será feita diretamente nas atas vigentes do PNCP."
+            )
+            selecao_arp = {"origem": "PNCP_TERMO", "termo": termo_arp_limpo}
+    else:
+        st.selectbox(
+            f"3️⃣ Selecione o código {'CATMAT' if tipo_item_arp == 'Material' else 'CATSER'}:",
+            ["Digite ao menos 3 letras (ou o código numérico) acima e pressione Enter..."],
+            disabled=True,
+            key="arp_sel_catalogo_aguardando",
+        )
 
     if st.button(
         "🚀 Buscar Atas Vigentes para Adesão",
