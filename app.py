@@ -22,6 +22,7 @@ MODALIDADES_PNCP = {
     12: "Credenciamento",
 }
 
+# Exatamente as 20 colunas solicitadas para Contratações
 COLUNAS_CONTRATACOES = [
     "numeroControlePNCP",
     "anoCompraPncp",
@@ -45,10 +46,13 @@ COLUNAS_CONTRATACOES = [
     "dataEncerramentoPropostaPncp",
 ]
 
-COLUNAS_ITENS = [
+# Campos da Seção 10.6 (Itens das Contratações)
+COLUNAS_ITENS_10_6 = [
     "idCompra",
+    "idCompraItem",
     "idContratacaoPNCP",
     "numeroItemCompra",
+    "numeroItemPncp",
     "materialOuServicoNome",
     "codItemCatalogo",
     "descricaoResumida",
@@ -66,18 +70,35 @@ COLUNAS_ITENS = [
     "dataResultado",
 ]
 
+# Campos da Seção 10.7 (Resultado Homologado dos Itens)
+COLUNAS_RESULTADOS_10_7 = [
+    "idCompra",
+    "idCompraItem",
+    "idContratacaoPNCP",
+    "numeroItemPncp",
+    "niFornecedor",
+    "nomeRazaoSocialFornecedor",
+    "porteFornecedorNome",
+    "quantidadeHomologada",
+    "valorUnitarioHomologado",
+    "valorTotalHomologado",
+    "percentualDesconto",
+    "situacaoCompraItemResultadoNome",
+    "dataResultadoPncp",
+]
 
-def criar_sessao_http() -> requests.Session:
+
+def criar_sessao_http(max_retries: int = 1) -> requests.Session:
     sessao = requests.Session()
-    estrategia_retry = Retry(
-        total=3,
-        connect=3,
-        read=3,
-        backoff_factor=1.5,
+    estrategia = Retry(
+        total=max_retries,
+        connect=max_retries,
+        read=0,  # Não trava repetindo requisições lentas de leitura
+        backoff_factor=0.5,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET"],
     )
-    adaptador = HTTPAdapter(max_retries=estrategia_retry)
+    adaptador = HTTPAdapter(max_retries=estrategia)
     sessao.mount("https://", adaptador)
     sessao.mount("http://", adaptador)
     return sessao
@@ -97,7 +118,8 @@ def consultar_paginas(
     sessao: requests.Session,
     endpoint: str,
     params_base: dict,
-    tamanho_pagina: int = 250,
+    tamanho_pagina: int = 500,
+    timeout_leitura: int = 25,
 ) -> tuple[list, int, str | None]:
     registros = []
     pagina = 1
@@ -112,11 +134,11 @@ def consultar_paginas(
                 f"{BASE_URL}{endpoint}",
                 params=params,
                 headers=headers,
-                timeout=(10, 60),
+                timeout=(8, timeout_leitura),
             )
             ultimo_status = resp.status_code
             if resp.status_code != 200:
-                erro_msg = f"HTTP {resp.status_code} em {endpoint}"
+                erro_msg = f"HTTP {resp.status_code}"
                 break
 
             payload = resp.json()
@@ -129,28 +151,30 @@ def consultar_paginas(
                 break
 
             pagina += 1
-            time.sleep(0.2)
+            time.sleep(0.15)
 
         except requests.exceptions.RequestException as exc:
             ultimo_status = 504
-            erro_msg = f"Instabilidade/Timeout em {endpoint}: {type(exc).__name__}"
+            erro_msg = type(exc).__name__
             break
 
     return registros, ultimo_status, erro_msg
 
 
-@st.cache_data(ttl=21600, show_spinner="Sincronizando contratações e itens da UG 787700...")
-def carregar_bases_completas(uasg: str, anos_historico: int = 1):
+# ==============================================================================
+# ETAPA 1 (RÁPIDA): CARGA DAS CONTRATAÇÕES (SEÇÃO 10.5)
+# ==============================================================================
+@st.cache_data(ttl=21600, show_spinner="Carregando contratações da UG 787700...")
+def carregar_contratacoes(uasg: str, anos_historico: int = 1):
     hoje = date.today()
     data_ini = date(hoje.year - anos_historico + 1, 1, 1)
     dt_ini_str = data_ini.strftime("%Y-%m-%d")
     dt_fim_str = hoje.strftime("%Y-%m-%d")
 
-    sessao = criar_sessao_http()
+    sessao = criar_sessao_http(max_retries=1)
+    lista_pncp = []
     avisos = []
 
-    # 1. Contratações PNCP (Seção 10.5)
-    lista_pncp = []
     for cod_mod, nome_mod in MODALIDADES_PNCP.items():
         itens, _, err = consultar_paginas(
             sessao,
@@ -162,68 +186,100 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 1):
                 "codigoModalidade": cod_mod,
             },
             tamanho_pagina=500,
+            timeout_leitura=25,
         )
         lista_pncp.extend(itens)
         if err:
-            avisos.append(f"Modalidade {nome_mod}: {err}")
+            avisos.append(f"{nome_mod}: {err}")
 
-    # 2. Itens das Contratações PNCP (Seção 10.6)
-    lista_itens = []
-    janelas_itens = fatiar_periodos(data_ini, hoje, max_dias=180)
-
-    for ini_j, fim_j in janelas_itens:
-        params_janela = {
-            "unidadeOrgaoCodigoUnidade": int(uasg),
-            "dataInclusaoPncpInicial": ini_j.strftime("%Y-%m-%d"),
-            "dataInclusaoPncpFinal": fim_j.strftime("%Y-%m-%d"),
-        }
-        lote_j, status_j, err_j = consultar_paginas(
-            sessao,
-            "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
-            params_janela,
-            tamanho_pagina=200,
-        )
-
-        if status_j == 400 and not lote_j:
-            for tipo in ["M", "S"]:
-                lote_tipo, _, err_t = consultar_paginas(
-                    sessao,
-                    "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
-                    {**params_janela, "materialOuServico": tipo},
-                    tamanho_pagina=200,
-                )
-                lista_itens.extend(lote_tipo)
-                if err_t:
-                    avisos.append(err_t)
-        else:
-            lista_itens.extend(lote_j)
-            if err_j:
-                avisos.append(f"Itens ({ini_j} a {fim_j}): {err_j}")
-
-    cols_internas_cont = ["idCompra"] + COLUNAS_CONTRATACOES
+    cols_internas = ["idCompra"] + COLUNAS_CONTRATACOES
     if lista_pncp:
         df_c = pd.DataFrame(lista_pncp).drop_duplicates(subset=["idCompra"], keep="last")
-        for col in cols_internas_cont:
+        for col in cols_internas:
             if col not in df_c.columns:
                 df_c[col] = None
-        df_c = df_c[cols_internas_cont].copy()
+        df_c = df_c[cols_internas].copy()
         df_c["anoCompraPncp"] = pd.to_numeric(df_c["anoCompraPncp"], errors="coerce").astype("Int64")
         df_c["valorTotalEstimado_num"] = pd.to_numeric(df_c["valorTotalEstimado"], errors="coerce")
         df_c["valorTotalHomologado_num"] = pd.to_numeric(df_c["valorTotalHomologado"], errors="coerce")
     else:
-        df_c = pd.DataFrame(columns=cols_internas_cont)
+        df_c = pd.DataFrame(columns=cols_internas)
 
+    ultima_sync = pd.Timestamp.now(tz="America/Sao_Paulo").strftime("%d/%m/%Y %H:%M")
+    return df_c, ultima_sync, avisos
+
+
+# ==============================================================================
+# ETAPA 2 (SOB DEMANDA): ITENS (10.6) E RESULTADOS/VENCEDORES (10.7)
+# ==============================================================================
+@st.cache_data(ttl=21600, show_spinner=False)
+def carregar_itens_e_resultados(uasg: str, anos_historico: int = 1):
+    hoje = date.today()
+    data_ini = date(hoje.year - anos_historico + 1, 1, 1)
+    janelas = fatiar_periodos(data_ini, hoje, max_dias=180)
+
+    sessao = criar_sessao_http(max_retries=1)
+    lista_itens = []
+    lista_resultados = []
+    avisos = []
+
+    barra = st.progress(0, text="Iniciando busca de itens e resultados...")
+    total_etapas = len(janelas) * 2
+    etapa_atual = 0
+
+    for ini_j, fim_j in janelas:
+        ini_str = ini_j.strftime("%Y-%m-%d")
+        fim_str = fim_j.strftime("%Y-%m-%d")
+
+        # Passo A: Resultados Homologados dos Itens (Seção 10.7 — rápido, exige só UG + datas)
+        etapa_atual += 1
+        barra.progress(etapa_atual / total_etapas, text=f"Buscando resultados homologados ({ini_str} a {fim_str})...")
+        lote_res, _, err_res = consultar_paginas(
+            sessao,
+            "/modulo-contratacoes/3_consultarResultadoItensContratacoes_PNCP_14133",
+            {
+                "unidadeOrgaoCodigoUnidade": str(uasg),
+                "dataResultadoPncpInicial": ini_str,
+                "dataResultadoPncpFinal": fim_str,
+            },
+            tamanho_pagina=500,
+            timeout_leitura=20,
+        )
+        lista_resultados.extend(lote_res)
+        if err_res:
+            avisos.append(f"Resultados 10.7 ({ini_str} a {fim_str}): {err_res}")
+
+        # Passo B: Itens das Contratações (Seção 10.6 — com materialOuServico='M' e 'S')
+        etapa_atual += 1
+        barra.progress(etapa_atual / total_etapas, text=f"Buscando detalhamento de itens ({ini_str} a {fim_str})...")
+        for tipo in ["M", "S"]:
+            lote_it, _, err_it = consultar_paginas(
+                sessao,
+                "/modulo-contratacoes/2_consultarItensContratacoes_PNCP_14133",
+                {
+                    "unidadeOrgaoCodigoUnidade": int(uasg),
+                    "materialOuServico": tipo,
+                    "dataInclusaoPncpInicial": ini_str,
+                    "dataInclusaoPncpFinal": fim_str,
+                },
+                tamanho_pagina=250,
+                timeout_leitura=18,
+            )
+            lista_itens.extend(lote_it)
+            if err_it:
+                avisos.append(f"Itens 10.6 [{tipo}] ({ini_str} a {fim_str}): {err_it}")
+
+    barra.empty()
+
+    # Trata DataFrame 10.6 (Itens)
     if lista_itens:
         df_i = pd.DataFrame(lista_itens)
         if "idCompraItem" in df_i.columns:
             df_i = df_i.drop_duplicates(subset=["idCompraItem"], keep="last")
-        elif {"idCompra", "numeroItemCompra"}.issubset(df_i.columns):
-            df_i = df_i.drop_duplicates(subset=["idCompra", "numeroItemCompra"], keep="last")
-
-        for col in COLUNAS_ITENS:
+        for col in COLUNAS_ITENS_10_6:
             if col not in df_i.columns:
                 df_i[col] = None
-        df_i = df_i[COLUNAS_ITENS].copy()
+        df_i = df_i[COLUNAS_ITENS_10_6].copy()
         for col_num in [
             "quantidade",
             "valorUnitarioEstimado",
@@ -234,13 +290,33 @@ def carregar_bases_completas(uasg: str, anos_historico: int = 1):
         ]:
             df_i[col_num] = pd.to_numeric(df_i[col_num], errors="coerce")
     else:
-        df_i = pd.DataFrame(columns=COLUNAS_ITENS)
+        df_i = pd.DataFrame(columns=COLUNAS_ITENS_10_6)
 
-    ultima_sync = pd.Timestamp.now(tz="America/Sao_Paulo").strftime("%d/%m/%Y %H:%M")
-    return df_c, df_i, ultima_sync, avisos
+    # Trata DataFrame 10.7 (Resultados Homologados)
+    if lista_resultados:
+        df_r = pd.DataFrame(lista_resultados)
+        if "idCompraItem" in df_r.columns:
+            df_r = df_r.drop_duplicates(subset=["idCompraItem"], keep="last")
+        for col in COLUNAS_RESULTADOS_10_7:
+            if col not in df_r.columns:
+                df_r[col] = None
+        df_r = df_r[COLUNAS_RESULTADOS_10_7].copy()
+        for col_num in [
+            "quantidadeHomologada",
+            "valorUnitarioHomologado",
+            "valorTotalHomologado",
+            "percentualDesconto",
+        ]:
+            df_r[col_num] = pd.to_numeric(df_r[col_num], errors="coerce")
+    else:
+        df_r = pd.DataFrame(columns=COLUNAS_RESULTADOS_10_7)
+
+    return df_i, df_r, avisos
 
 
-# --- RENDERIZAÇÃO IMEDIATA DA INTERFACE ---
+# ==============================================================================
+# INTERFACE PRINCIPAL
+# ==============================================================================
 st.title(f"📊 SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA (UG {UASG_PADRAO})")
 
 with st.sidebar:
@@ -252,31 +328,28 @@ with st.sidebar:
         format_func=lambda x: f"Últimos {x} ano(s)",
     )
 
-    if st.button("🔄 Atualizar base agora", width="stretch"):
-        carregar_bases_completas.clear()
+    if st.button("🔄 Atualizar contratações agora", width="stretch"):
+        carregar_contratacoes.clear()
+        carregar_itens_e_resultados.clear()
+        st.session_state["itens_carregados"] = False
         st.rerun()
 
-# --- CARGA DOS DADOS ---
-df, df_itens, ultima_sync, avisos_sync = carregar_bases_completas(UASG_PADRAO, anos)
+# Carga imediata e leve das Contratações
+df, ultima_sync, avisos_cont = carregar_contratacoes(UASG_PADRAO, anos)
 
 if ultima_sync:
-    st.caption(f"Base sincronizada automaticamente em: **{ultima_sync}** (Cache ativo por 6h)")
+    st.caption(f"Contratações sincronizadas em: **{ultima_sync}** (Cache ativo por 6h)")
 
-if avisos_sync:
-    with st.expander("⚠️ Avisos da última sincronização com o Compras.gov.br", expanded=False):
-        for av in set(avisos_sync):
+if avisos_cont:
+    with st.expander("⚠️ Avisos na consulta de contratações", expanded=False):
+        for av in set(avisos_cont):
             st.warning(av)
 
 if df.empty:
     st.warning("Nenhuma contratação encontrada para a UG e período selecionados.")
     st.stop()
 
-if not df_itens.empty:
-    mapa_proc = df[["idCompra", "processo", "modalidadeNome", "numeroControlePNCP"]].drop_duplicates("idCompra")
-    df_itens_enriq = df_itens.merge(mapa_proc, on="idCompra", how="left")
-else:
-    df_itens_enriq = df_itens.copy()
-
+# Classificação das Dispensas com Disputa
 cond_aviso = (
     df["tipoInstrumentoConvocatorioNome"].fillna("").astype(str).str.strip().str.casefold()
     == "aviso de contratação direta"
@@ -293,10 +366,13 @@ if not df_disp.empty:
 
 aba_dispensas, aba_itens, aba_geral = st.tabs([
     f"⚡ Dispensas c/ Disputa ({len(df_disp)})",
-    f"📦 Itens e Vencedores ({len(df_itens_enriq)})",
-    f"🏛️ Contratações ({len(df)})",
+    "📦 Itens e Vencedores",
+    f"🏛️ Todas as Contratações ({len(df)})",
 ])
 
+# ------------------------------------------------------------------------------
+# ABA 1: DASHBOARD DE DISPENSAS COM DISPUTA
+# ------------------------------------------------------------------------------
 with aba_dispensas:
     st.subheader("Aviso de Contratação Direta — Dispensa Com Disputa")
 
@@ -327,90 +403,152 @@ with aba_dispensas:
             hide_index=True,
         )
 
-        st.markdown("#### 🔍 Consultar itens e vencedor de uma Dispensa específica")
-        opcoes_disp = {
-            f"{row['processo']} | {row['numeroControlePNCP']} ({row['Status_Disputa']})": row["idCompra"]
-            for _, row in df_disp_view.iterrows()
-        }
-        if opcoes_disp and not df_itens_enriq.empty:
-            escolha = st.selectbox("Selecione o processo:", list(opcoes_disp.keys()))
-            id_escolhido = opcoes_disp[escolha]
-            itens_da_disp = df_itens_enriq[df_itens_enriq["idCompra"] == id_escolhido]
-            if not itens_da_disp.empty:
-                st.dataframe(itens_da_disp, width="stretch", hide_index=True)
-            else:
-                st.caption("Nenhum item retornado para esta compra no período consultado.")
-
-with aba_itens:
-    st.subheader("Itens Licitados, Valores Homologados e Fornecedores Vencedores")
-
-    if df_itens_enriq.empty:
-        st.warning("Nenhum item retornado pelo endpoint 10.6 para o período selecionado.")
-    else:
-        tot_hom_itens = df_itens_enriq["valorTotalResultado"].sum(min_count=1)
-        tot_hom_itens = 0.0 if pd.isna(tot_hom_itens) else tot_hom_itens
-
-        itens_com_res = df_itens_enriq[df_itens_enriq["valorTotalResultado"].notna()]
-        economia = (itens_com_res["valorTotal"].fillna(0) - itens_com_res["valorTotalResultado"].fillna(0)).sum()
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Total de Itens", len(df_itens_enriq))
-        m2.metric("Itens Adjudicados/Homologados", len(itens_com_res))
-        m3.metric("Total Homologado (Itens)", f"R$ {tot_hom_itens:,.2f}")
-        m4.metric("Economia vs. Estimado", f"R$ {economia:,.2f}")
-
-        st.divider()
-
-        col_f1, col_f2 = st.columns(2)
-        forn_filtro = col_f1.text_input("Filtrar por Empresa Vencedora ou CNPJ:")
-        item_filtro = col_f2.text_input("Filtrar por Descrição do Item, Processo ou CATMAT/CATSER:")
-
-        df_itens_view = df_itens_enriq.copy()
-        if forn_filtro:
-            mask_forn = (
-                df_itens_view["nomeFornecedor"].fillna("").str.contains(forn_filtro, case=False)
-                | df_itens_view["codFornecedor"].fillna("").str.contains(forn_filtro, case=False)
-            )
-            df_itens_view = df_itens_view[mask_forn]
-
-        if item_filtro:
-            mask_item = (
-                df_itens_view["descricaoResumida"].fillna("").str.contains(item_filtro, case=False)
-                | df_itens_view["processo"].fillna("").str.contains(item_filtro, case=False)
-                | df_itens_view["codItemCatalogo"].astype(str).str.contains(item_filtro, case=False)
-            )
-            df_itens_view = df_itens_view[mask_item]
-
-        cols_exibir_itens = [
-            "processo",
-            "modalidadeNome",
-            "numeroItemCompra",
-            "materialOuServicoNome",
-            "codItemCatalogo",
-            "descricaoResumida",
-            "unidadeMedida",
-            "quantidade",
-            "valorUnitarioEstimado",
-            "valorTotal",
-            "situacaoCompraItemNome",
-            "codFornecedor",
-            "nomeFornecedor",
-            "quantidadeResultado",
-            "valorUnitarioResultado",
-            "valorTotalResultado",
-            "dataResultado",
-            "numeroControlePNCP",
-        ]
-        st.dataframe(df_itens_view[cols_exibir_itens], width="stretch", hide_index=True)
-
-        csv_itens = df_itens_view[cols_exibir_itens].to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
+        csv_disp = df_disp_view[["Status_Disputa"] + COLUNAS_CONTRATACOES].to_csv(
+            index=False, sep=";", encoding="utf-8-sig"
+        ).encode("utf-8-sig")
         st.download_button(
-            "📥 Baixar Planilha de Itens e Vencedores (CSV)",
-            data=csv_itens,
-            file_name=f"itens_vencedores_ug_{UASG_PADRAO}.csv",
+            "📥 Baixar Dispensas com Disputa (CSV)",
+            data=csv_disp,
+            file_name=f"dispensas_disputa_ug_{UASG_PADRAO}.csv",
             mime="text/csv",
         )
 
+# ------------------------------------------------------------------------------
+# ABA 2: ITENS E EMPRESAS VENCEDORAS (CARGA SOB DEMANDA)
+# ------------------------------------------------------------------------------
+with aba_itens:
+    st.subheader("Itens Licitados, Valores Homologados e Empresas Vencedoras")
+    st.caption(
+        "Para manter o painel instantâneo ao abrir, a consulta detalhada de itens (Seções 10.6 e 10.7) é carregada sob demanda abaixo."
+    )
+
+    if st.button("🔍 Carregar Itens e Empresas Vencedoras", type="primary"):
+        st.session_state["itens_carregados"] = True
+
+    if st.session_state.get("itens_carregados", False):
+        df_itens, df_res, avisos_it = carregar_itens_e_resultados(UASG_PADRAO, anos)
+
+        if avisos_it:
+            with st.expander("⚠️ Avisos da API de Itens/Resultados", expanded=False):
+                for av in set(avisos_it):
+                    st.warning(av)
+
+        mapa_proc = df[["idCompra", "processo", "modalidadeNome", "numeroControlePNCP", "objetoCompra"]].drop_duplicates("idCompra")
+
+        if not df_itens.empty:
+            df_itens_enriq = df_itens.merge(mapa_proc, on="idCompra", how="left")
+            if not df_res.empty:
+                cols_extra_res = [
+                    "idCompraItem",
+                    "porteFornecedorNome",
+                    "percentualDesconto",
+                    "valorUnitarioHomologado",
+                    "valorTotalHomologado",
+                    "nomeRazaoSocialFornecedor",
+                    "niFornecedor",
+                ]
+                df_itens_enriq = df_itens_enriq.merge(df_res[cols_extra_res], on="idCompraItem", how="left")
+                df_itens_enriq["Empresa_Vencedora"] = df_itens_enriq["nomeRazaoSocialFornecedor"].fillna(
+                    df_itens_enriq["nomeFornecedor"]
+                )
+                df_itens_enriq["CNPJ_CPF_Vencedor"] = df_itens_enriq["niFornecedor"].fillna(
+                    df_itens_enriq["codFornecedor"]
+                )
+                df_itens_enriq["Valor_Homologado_Final"] = df_itens_enriq["valorTotalHomologado"].fillna(
+                    df_itens_enriq["valorTotalResultado"]
+                )
+            else:
+                df_itens_enriq["Empresa_Vencedora"] = df_itens_enriq["nomeFornecedor"]
+                df_itens_enriq["CNPJ_CPF_Vencedor"] = df_itens_enriq["codFornecedor"]
+                df_itens_enriq["Valor_Homologado_Final"] = df_itens_enriq["valorTotalResultado"]
+
+            tot_hom = df_itens_enriq["Valor_Homologado_Final"].sum(min_count=1)
+            tot_hom = 0.0 if pd.isna(tot_hom) else tot_hom
+            itens_hom = df_itens_enriq[df_itens_enriq["Valor_Homologado_Final"].notna()]
+            economia = (itens_hom["valorTotal"].fillna(0) - itens_hom["Valor_Homologado_Final"].fillna(0)).sum()
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Total de Itens", len(df_itens_enriq))
+            m2.metric("Itens Homologados", len(itens_hom))
+            m3.metric("Total Homologado", f"R$ {tot_hom:,.2f}")
+            m4.metric("Economia vs. Estimado", f"R$ {economia:,.2f}")
+
+            st.divider()
+
+            c1, c2 = st.columns(2)
+            filtro_forn = c1.text_input("Filtrar por Empresa Vencedora ou CNPJ:")
+            filtro_item = c2.text_input("Filtrar por Descrição do Item, Processo ou CATMAT/CATSER:")
+
+            df_view = df_itens_enriq.copy()
+            if filtro_forn:
+                mask_f = (
+                    df_view["Empresa_Vencedora"].fillna("").str.contains(filtro_forn, case=False)
+                    | df_view["CNPJ_CPF_Vencedor"].fillna("").str.contains(filtro_forn, case=False)
+                )
+                df_view = df_view[mask_f]
+            if filtro_item:
+                mask_i = (
+                    df_view["descricaoResumida"].fillna("").str.contains(filtro_item, case=False)
+                    | df_view["processo"].fillna("").str.contains(filtro_item, case=False)
+                    | df_view["codItemCatalogo"].astype(str).str.contains(filtro_item, case=False)
+                )
+                df_view = df_view[mask_i]
+
+            cols_exibir = [
+                c for c in [
+                    "processo",
+                    "modalidadeNome",
+                    "numeroItemCompra",
+                    "materialOuServicoNome",
+                    "codItemCatalogo",
+                    "descricaoResumida",
+                    "unidadeMedida",
+                    "quantidade",
+                    "valorUnitarioEstimado",
+                    "valorTotal",
+                    "situacaoCompraItemNome",
+                    "CNPJ_CPF_Vencedor",
+                    "Empresa_Vencedora",
+                    "porteFornecedorNome",
+                    "valorUnitarioResultado",
+                    "Valor_Homologado_Final",
+                    "percentualDesconto",
+                    "dataResultado",
+                    "numeroControlePNCP",
+                ] if c in df_view.columns
+            ]
+            st.dataframe(df_view[cols_exibir], width="stretch", hide_index=True)
+
+            csv_it = df_view[cols_exibir].to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
+            st.download_button(
+                "📥 Baixar Itens e Vencedores (CSV)",
+                data=csv_it,
+                file_name=f"itens_vencedores_ug_{UASG_PADRAO}.csv",
+                mime="text/csv",
+            )
+
+        elif not df_res.empty:
+            # Fallback caso apenas a Seção 10.7 responda dentro do timeout
+            st.info("Exibindo resultados homologados retornados pela Seção 10.7:")
+            df_res_enriq = df_res.merge(mapa_proc, on="idCompra", how="left")
+            st.dataframe(df_res_enriq, width="stretch", hide_index=True)
+
+            csv_res = df_res_enriq.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
+            st.download_button(
+                "📥 Baixar Resultados Homologados (CSV)",
+                data=csv_res,
+                file_name=f"resultados_homologados_ug_{UASG_PADRAO}.csv",
+                mime="text/csv",
+            )
+        else:
+            st.warning(
+                "O servidor do Compras.gov.br não retornou itens no tempo limite para o período selecionado. "
+                "Tente reduzir o período para 'Últimos 1 ano(s)' na barra lateral."
+            )
+
+# ------------------------------------------------------------------------------
+# ABA 3: TODAS AS CONTRATAÇÕES (APENAS AS 20 COLUNAS)
+# ------------------------------------------------------------------------------
 with aba_geral:
     st.subheader("Base Consolidada de Contratações (20 Colunas)")
     st.dataframe(df[COLUNAS_CONTRATACOES], width="stretch", hide_index=True)
