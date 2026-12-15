@@ -4,31 +4,22 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Processos UG 787700 - Compras.gov.br", layout="wide")
-st.title("Consulta de Processos — API Dados Abertos Compras.gov.br")
+st.set_page_config(page_title="SISOBTENÇÃO — UG 787700", layout="wide")
 
 BASE_URL = "https://dadosabertos.compras.gov.br"
+UASG_PADRAO = "787700"
 
-# Códigos da Seção 10.1 do Manual (Indicadores de Modalidade da Compra)
+# Modalidades principais da Seção 10.1 do Manual v2.0
 MODALIDADES_PNCP = {
-    5: "05 - Pregão",
-    6: "06 - Dispensa de Licitação",
-    7: "07 - Inexigibilidade de Licitação",
-    3: "03 - Concorrência",
-    12: "12 - Credenciamento",
-    1: "01 - Convite",
-    2: "02 - Tomada de Preços",
-    4: "04 - Concorrência Internacional",
-    20: "20 - Concurso",
-    22: "22 - Tomada de Preços (Técnica e Preço)",
-    33: "33 - Concorrência (Técnica e Preço)",
-    44: "44 - Concorrência Internacional (Técnica e Preço)",
-    57: "57 - Convênio",
+    5: "Pregão",
+    6: "Dispensa de Licitação",
+    7: "Inexigibilidade",
+    3: "Concorrência",
+    12: "Credenciamento",
 }
 
 
 def fatiar_anos(inicio: date, fim: date, max_dias: int = 364):
-    """Divide períodos maiores que 1 ano para respeitar o limite de 365 dias do Módulo Legado."""
     janelas = []
     atual = inicio
     while atual <= fim:
@@ -38,9 +29,7 @@ def fatiar_anos(inicio: date, fim: date, max_dias: int = 364):
     return janelas
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def consultar_todas_paginas(endpoint: str, params_base: dict) -> list:
-    """Percorre todas as páginas até paginasRestantes == 0."""
+def consultar_paginas(endpoint: str, params_base: dict) -> list:
     registros = []
     pagina = 1
     headers = {"accept": "*/*"}
@@ -48,9 +37,8 @@ def consultar_todas_paginas(endpoint: str, params_base: dict) -> list:
     while True:
         params = {**params_base, "pagina": pagina, "tamanhoPagina": 500}
         resp = requests.get(f"{BASE_URL}{endpoint}", params=params, headers=headers, timeout=30)
-
         if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code} em {resp.url} -> {resp.text[:300]}")
+            break
 
         payload = resp.json()
         lote = payload.get("resultado", [])
@@ -62,106 +50,113 @@ def consultar_todas_paginas(endpoint: str, params_base: dict) -> list:
             break
 
         pagina += 1
-        time.sleep(0.2)
+        time.sleep(0.15)
 
     return registros
 
 
-col1, col2, col3, col4 = st.columns([1.2, 1, 1, 1.5])
-uasg = col1.text_input("Código UASG / UG", value="787700")
-data_ini = col2.date_input("Data Inicial", value=date(2025, 1, 1), format="DD/MM/YYYY")
-data_fim = col3.date_input("Data Final", value=date.today(), format="DD/MM/YYYY")
-fonte = col4.selectbox(
-    "Módulo da API (Manual v2.0)",
-    [
-        "Contratações PNCP (Lei 14.133/2021)",
-        "Licitações (Módulo Legado - todas as modalidades)",
-        "Contratos da UG (Módulo Contratos)",
-    ],
-)
+@st.cache_data(ttl=21600, show_spinner="Sincronizando bases da UG 787700 no Compras.gov.br...")
+def carregar_todas_bases(uasg: str, anos_historico: int = 2):
+    hoje = date.today()
+    data_ini = date(hoje.year - anos_historico + 1, 1, 1)
 
-modalidades_sel = []
-if fonte == "Contratações PNCP (Lei 14.133/2021)":
-    modalidades_sel = st.multiselect(
-        "Modalidades a varrer automaticamente (Seção 10.1)",
-        options=list(MODALIDADES_PNCP.keys()),
-        default=[5, 6, 7, 3, 12],
-        format_func=lambda k: MODALIDADES_PNCP[k],
+    # 1. Contratações PNCP (Lei 14.133/2021)
+    lista_pncp = []
+    for cod_mod in MODALIDADES_PNCP.keys():
+        itens = consultar_paginas(
+            "/modulo-contratacoes/1_consultarContratacoes_PNCP_14133",
+            {
+                "unidadeOrgaoCodigoUnidade": str(uasg),
+                "dataPublicacaoPncpInicial": data_ini.strftime("%Y-%m-%d"),
+                "dataPublicacaoPncpFinal": hoje.strftime("%Y-%m-%d"),
+                "codigoModalidade": cod_mod,
+            },
+        )
+        lista_pncp.extend(itens)
+
+    # 2. Módulo Legado (Licitações - janelas de até 365 dias)
+    lista_legado = []
+    for ini_j, fim_j in fatiar_anos(data_ini, hoje, max_dias=364):
+        itens = consultar_paginas(
+            "/modulo-legado/1_consultarLicitacao",
+            {
+                "uasg": int(uasg),
+                "data_publicacao_inicial": ini_j.strftime("%Y-%m-%d"),
+                "data_publicacao_final": fim_j.strftime("%Y-%m-%d"),
+            },
+        )
+        lista_legado.extend(itens)
+
+    # 3. Contratos da UG
+    lista_contratos = consultar_paginas(
+        "/modulo-contratos/1_consultarContratos",
+        {
+            "codigoUnidadeGestora": int(uasg),
+            "dataVigenciaInicialMin": data_ini.strftime("%Y-%m-%d"),
+            "dataVigenciaInicialMax": hoje.strftime("%Y-%m-%d"),
+        },
     )
 
-if st.button("Buscar todos os processos da UG", type="primary"):
-    if data_ini > data_fim:
-        st.error("A data inicial deve ser menor ou igual à data final.")
-        st.stop()
+    df_pncp = pd.DataFrame(lista_pncp)
+    df_legado = pd.DataFrame(lista_legado)
+    df_contratos = pd.DataFrame(lista_contratos)
+    ultima_sync = pd.Timestamp.now(tz="America/Sao_Paulo").strftime("%d/%m/%Y %H:%M")
 
-    todos_registros = []
-    status = st.empty()
+    return df_pncp, df_legado, df_contratos, ultima_sync
 
-    try:
-        if fonte == "Contratações PNCP (Lei 14.133/2021)":
-            if not modalidades_sel:
-                st.warning("Selecione ao menos uma modalidade.")
-                st.stop()
 
-            for mod in modalidades_sel:
-                status.info(f"Consultando {MODALIDADES_PNCP[mod]}...")
-                itens = consultar_todas_paginas(
-                    "/modulo-contratacoes/1_consultarContratacoes_PNCP_14133",
-                    {
-                        "unidadeOrgaoCodigoUnidade": str(uasg).strip(),
-                        "dataPublicacaoPncpInicial": data_ini.strftime("%Y-%m-%d"),
-                        "dataPublicacaoPncpFinal": data_fim.strftime("%Y-%m-%d"),
-                        "codigoModalidade": mod,
-                    },
-                )
-                todos_registros.extend(itens)
+# --- BARRA LATERAL (CONTROLE DE CACHE E FILTROS) ---
+with st.sidebar:
+    st.header("⚙️ Painel de Controle")
+    anos = st.selectbox("Janela histórica", [1, 2, 3], index=1, format_func=lambda x: f"Últimos {x} ano(s)")
 
-        elif fonte == "Licitações (Módulo Legado - todas as modalidades)":
-            janelas = fatiar_anos(data_ini, data_fim, max_dias=364)
-            for idx, (ini_j, fim_j) in enumerate(janelas, start=1):
-                status.info(f"Consultando janela {idx}/{len(janelas)} ({ini_j} a {fim_j})...")
-                itens = consultar_todas_paginas(
-                    "/modulo-legado/1_consultarLicitacao",
-                    {
-                        "uasg": int(uasg),
-                        "data_publicacao_inicial": ini_j.strftime("%Y-%m-%d"),
-                        "data_publicacao_final": fim_j.strftime("%Y-%m-%d"),
-                    },
-                )
-                todos_registros.extend(itens)
+    if st.button("🔄 Atualizar dados da API agora", use_container_width=True):
+        carregar_todas_bases.clear()
+        st.rerun()
 
-        else:
-            status.info("Consultando contratos vigentes no período...")
-            todos_registros = consultar_todas_paginas(
-                "/modulo-contratos/1_consultarContratos",
-                {
-                    "codigoUnidadeGestora": int(uasg),
-                    "dataVigenciaInicialMin": data_ini.strftime("%Y-%m-%d"),
-                    "dataVigenciaInicialMax": data_fim.strftime("%Y-%m-%d"),
-                },
-            )
+# --- CARGA AUTOMÁTICA (SEM PRECISAR CLICAR EM BUSCAR) ---
+df_pncp, df_legado, df_contratos, ultima_sync = carregar_todas_bases(UASG_PADRAO, anos)
 
-        status.empty()
+st.title(f"📊 Painel de Obtenção e Contratos — UG {UASG_PADRAO}")
+st.caption(f"Base sincronizada automaticamente em: **{ultima_sync}** (Cache ativo por 6h)")
 
-        if todos_registros:
-            df = pd.DataFrame(todos_registros)
-            st.success(f"Total encontrado: {len(df)} registro(s) para a UG {uasg}.")
+# --- DASHBOARD AUTOMÁTICO ---
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Contratações PNCP (14.133)", len(df_pncp))
+c2.metric("Licitações (Legado)", len(df_legado))
+c3.metric("Contratos Vigentes/Período", len(df_contratos))
 
-            # Filtro rápido por número de processo ou objeto na própria tela
-            busca = st.text_input("Filtrar na tabela (por número do processo, objeto, modalidade...):")
-            if busca:
-                mask = df.astype(str).apply(lambda col: col.str.contains(busca, case=False, na=False)).any(axis=1)
-                df_exibir = df[mask]
-            else:
-                df_exibir = df
+vol_homologado = pd.to_numeric(df_pncp.get("valorTotalHomologado", 0), errors="coerce").sum() if not df_pncp.empty else 0.0
+c4.metric("Homologado PNCP", f"R$ {vol_homologado:,.2f}")
 
-            st.dataframe(df_exibir, use_container_width=True)
+aba_pncp, aba_legado, aba_contratos = st.tabs([
+    "🏛️ Contratações PNCP (14.133)",
+    "📁 Licitações (Legado)",
+    "📑 Contratos",
+])
 
-            csv = df_exibir.to_csv(index=False).encode("utf-8-sig")
-            st.download_button("Baixar resultado em CSV", data=csv, file_name=f"processos_ug_{uasg}.csv", mime="text/csv")
-        else:
-            st.info("Nenhum processo retornado para a UG e período informados.")
+with aba_pncp:
+    if not df_pncp.empty:
+        col_g1, col_g2 = st.columns(2)
+        with col_g1:
+            st.subheader("Processos por Modalidade")
+            st.bar_chart(df_pncp["modalidadeNome"].value_counts())
+        with col_g2:
+            st.subheader("Processos por Situação")
+            st.bar_chart(df_pncp["situacaoCompraNomePncp"].value_counts())
 
-    except Exception as e:
-        status.empty()
-        st.error(f"Erro ao consultar a API: {e}")
+        st.dataframe(df_pncp, use_container_width=True, hide_index=True)
+    else:
+        st.info("Nenhuma contratação PNCP encontrada no período.")
+
+with aba_legado:
+    if not df_legado.empty:
+        st.dataframe(df_legado, use_container_width=True, hide_index=True)
+    else:
+        st.info("Nenhuma licitação no módulo legado para o período.")
+
+with aba_contratos:
+    if not df_contratos.empty:
+        st.dataframe(df_contratos, use_container_width=True, hide_index=True)
+    else:
+        st.info("Nenhum contrato encontrado para o período.")
