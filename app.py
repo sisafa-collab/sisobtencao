@@ -4,7 +4,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="SISOBTENÇÃO — UG 787700", layout="wide")
+st.set_page_config(page_title="SISOBTENÇÃO — HOSPITAL NAVAL DE BRASÍLIA - EM ANDAMENTO", layout="wide")
 
 BASE_URL = "https://dadosabertos.compras.gov.br"
 UASG_PADRAO = "787700"
