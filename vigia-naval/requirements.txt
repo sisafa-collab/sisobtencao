@@ -1,0 +1,8 @@
+streamlit
+pandas
+requests
+urllib3
+plotly
+gspread
+google-auth
+streamlit-searchbox
