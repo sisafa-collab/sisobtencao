@@ -8,7 +8,7 @@ from modulos.demandante import render_demandante
 from modulos.licitacoes import render_licitacoes
 from modulos.material import render_material
 
-st.set_page_config(page_title="VIGIA NAVAL — HNBra", layout="wide")
+st.set_page_config(page_title="VIGIA NAVAL", layout="wide")
 
 SHEET_ID_PADRAO = "1Dg-4CeSPhxp6A4fBtdDvX3kE0uzyHP84bRghrJq5oR8"
 
