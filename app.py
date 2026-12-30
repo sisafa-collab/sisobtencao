@@ -1,4 +1,5 @@
 import base64
+import html
 import os
 import textwrap
 import unicodedata
@@ -36,6 +37,10 @@ def para_bool(valor) -> bool:
     return normalizar_chave(str(valor)) in ("TRUE", "VERDADEIRO", "SIM", "S", "1")
 
 
+def esc(valor) -> str:
+    return html.escape(str(valor or ""), quote=True)
+
+
 def aplicar_tema_neon():
     css = textwrap.dedent("""
         <style>
@@ -52,16 +57,17 @@ def aplicar_tema_neon():
           --neon-suave: rgba(var(--neon-rgb), 0.32);
           --fundo-app: #08111c;
         }
-        /* 1. Fundo escuro global (necessário para o neon destacar) */
+        /* 1. Fundo escuro global e ocultamento definitivo da barra lateral */
         .stApp,
         [data-testid="stAppViewContainer"],
         [data-testid="stMain"] {
           background-color: var(--fundo-app) !important;
         }
         [data-testid="stSidebar"],
-        [data-testid="stSidebar"] > div:first-child {
-          background-color: #060d17 !important;
-          border-right: 1px solid rgba(var(--neon-rgb), 0.32) !important;
+        [data-testid="collapsedControl"],
+        [data-testid="stSidebarCollapsedControl"] {
+          display: none !important;
+          visibility: hidden !important;
         }
         /* 2. Títulos e valores de métricas — brilho neon forte */
         .stApp h1,
@@ -115,7 +121,7 @@ def aplicar_tema_neon():
           color: var(--neon) !important;
           text-shadow: none !important;
         }
-        /* 5. Códigos inline (ex.: setor e perfil na barra lateral) */
+        /* 5. Códigos inline */
         .stApp code,
         .stApp pre {
           background-color: rgba(var(--neon-rgb), 0.10) !important;
@@ -135,6 +141,14 @@ def aplicar_tema_neon():
           text-shadow: 0 0 5px var(--neon-medio) !important;
           border: 1px solid rgba(var(--neon-rgb), 0.45) !important;
           caret-color: var(--neon) !important;
+        }
+        .stTextInput input:disabled,
+        .stTextArea textarea:disabled {
+          opacity: 0.92 !important;
+          -webkit-text-fill-color: rgba(var(--neon-rgb), 0.90) !important;
+          color: rgba(var(--neon-rgb), 0.90) !important;
+          background-color: rgba(8, 17, 28, 0.65) !important;
+          border: 1px dashed rgba(var(--neon-rgb), 0.35) !important;
         }
         .stTextInput input::placeholder,
         .stTextArea textarea::placeholder {
@@ -163,7 +177,7 @@ def aplicar_tema_neon():
         [role="option"][aria-selected="true"] {
           background-color: rgba(var(--neon-rgb), 0.18) !important;
         }
-        /* 8. Botões neon (incluindo "Entrar") */
+        /* 8. Botões neon */
         .stApp div.stButton > button,
         .stApp button[kind="primaryFormSubmit"],
         .stApp button[kind="secondaryFormSubmit"],
@@ -173,7 +187,7 @@ def aplicar_tema_neon():
           border-radius: 8px !important;
           color: var(--neon-texto) !important;
           font-weight: 800 !important;
-          letter-spacing: 0.06em !important;
+          letter-spacing: 0.04em !important;
           box-shadow:
             0 0 10px var(--neon-suave),
             inset 0 0 10px rgba(var(--neon-rgb), 0.10) !important;
@@ -206,7 +220,45 @@ def aplicar_tema_neon():
           color: #061018 !important;
           text-shadow: none !important;
         }
-        /* 9. Abas, linhas divisórias, expanders e alertas */
+        /* 9. Barra superior e painel Dados do usuário */
+        .st-key-vigia_topbar {
+          background: rgba(6, 13, 23, 0.94) !important;
+          border: 1.5px solid rgba(var(--neon-rgb), 0.45) !important;
+          border-radius: 12px !important;
+          padding: 0.65rem 1.0rem !important;
+          box-shadow: 0 0 16px var(--neon-suave) !important;
+          margin-bottom: 0.75rem !important;
+        }
+        .st-key-vigia_topbar button {
+          white-space: nowrap !important;
+        }
+        .vigia-topbar-info {
+          display: flex;
+          flex-direction: column;
+          justify-content: center;
+          line-height: 1.3;
+        }
+        .vigia-topbar-brand {
+          font-size: 1.05rem;
+          font-weight: 800;
+          letter-spacing: 0.05em;
+          color: var(--neon-texto);
+          text-shadow: 0 0 6px var(--neon-forte), 0 0 14px var(--neon-medio);
+        }
+        .vigia-topbar-user {
+          font-size: 0.88rem;
+          margin-top: 0.15rem;
+          color: var(--neon-texto);
+        }
+        .st-key-vigia_dados_usuario {
+          background: rgba(9, 17, 28, 0.94) !important;
+          border: 1.5px solid rgba(var(--neon-rgb), 0.45) !important;
+          border-radius: 12px !important;
+          padding: 1.0rem 1.25rem !important;
+          box-shadow: 0 0 18px var(--neon-suave) !important;
+          margin-bottom: 1.0rem !important;
+        }
+        /* 10. Abas, linhas divisórias, expanders e alertas */
         hr {
           border: none !important;
           border-top: 1px solid rgba(var(--neon-rgb), 0.45) !important;
@@ -236,16 +288,18 @@ def aplicar_tema_neon():
     st.markdown(css, unsafe_allow_html=True)
 
 
-def ocultar_chrome_streamlit(ocultar_header_completo: bool = False):
-    regra_header = (
-        'header[data-testid="stHeader"] { display: none !important; }'
-        if ocultar_header_completo
-        else 'header[data-testid="stHeader"] { background: transparent !important; }'
+def ocultar_chrome_streamlit(ajustar_topo_interno: bool = False):
+    padding_css = (
+        ".block-container { padding-top: 1.0rem !important; padding-bottom: 1.5rem !important; }"
+        if ajustar_topo_interno
+        else ""
     )
     st.markdown(
         f"""
 <style>
-{regra_header}
+header[data-testid="stHeader"] {{
+  display: none !important;
+}}
 #MainMenu,
 footer,
 [data-testid="stToolbar"],
@@ -260,6 +314,7 @@ footer,
   display: none !important;
   visibility: hidden !important;
 }}
+{padding_css}
 </style>
         """.strip(),
         unsafe_allow_html=True,
@@ -279,9 +334,6 @@ def aplicar_fundo_login(caminho_img: str = "LOGO-VIGIA-NAVAL.png"):
     st.markdown(
         f"""
 <style>
-[data-testid="stSidebar"] {{
-  display: none !important;
-}}
 .stApp {{
   background-color: #08111c !important;
   {bg_img_css}
@@ -314,8 +366,8 @@ def aplicar_fundo_login(caminho_img: str = "LOGO-VIGIA-NAVAL.png"):
     )
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def carregar_usuarios_sheets() -> pd.DataFrame:
+@st.cache_resource(ttl=3600, show_spinner=False)
+def obter_cliente_gspread():
     if "gcp_service_account" not in st.secrets:
         raise RuntimeError(
             "Configure [gcp_service_account] e SHEET_ID em Settings → Secrets no Streamlit Cloud."
@@ -330,11 +382,20 @@ def carregar_usuarios_sheets() -> pd.DataFrame:
     creds = Credentials.from_service_account_info(
         dict(st.secrets["gcp_service_account"]), scopes=scopes
     )
-    client = gspread.authorize(creds)
+    return gspread.authorize(creds)
+
+
+def obter_planilha_e_aba_usuarios():
+    client = obter_cliente_gspread()
     sheet_id = str(st.secrets.get("SHEET_ID", SHEET_ID_PADRAO)).strip()
     sh = client.open_by_key(sheet_id)
     aba = sh.worksheet("usuarios")
+    return sh, aba
 
+
+@st.cache_data(ttl=300, show_spinner=False)
+def carregar_usuarios_sheets() -> pd.DataFrame:
+    _, aba = obter_planilha_e_aba_usuarios()
     valores = aba.get_all_values()
     if len(valores) < 2:
         return pd.DataFrame()
@@ -354,148 +415,83 @@ def carregar_usuarios_sheets() -> pd.DataFrame:
     return pd.DataFrame(linhas_ajustadas, columns=colunas_validas)
 
 
-def tela_login():
-    ocultar_chrome_streamlit(ocultar_header_completo=True)
-    aplicar_fundo_login("LOGO-VIGIA-NAVAL.png")
+def atualizar_senha_usuario_sheets(nip: str, senha_atual: str, nova_senha: str) -> tuple[bool, str]:
+    from gspread.utils import rowcol_to_a1
 
-    _, col_l, _ = st.columns([1.15, 1.0, 1.15])
-    with col_l:
-        with st.form("form_login_vigia"):
-            st.markdown(
-                """
-<div style="text-align: center; margin-bottom: 0.8rem;">
-<h2 style="margin: 0;">🛡️ VIGIA NAVAL</h2>
-<p style="margin: 0.25rem 0 0 0; font-size: 0.88rem;">Hospital Naval de Brasília — UG 787700</p>
-</div>
-                """.strip(),
-                unsafe_allow_html=True,
-            )
-            nip_in = st.text_input("NIP:")
-            senha_in = st.text_input("Senha:", type="password")
-            entrar = st.form_submit_button("Entrar", type="primary", width="stretch")
+    nip_alvo = limpar_nip(nip)
+    sh, aba = obter_planilha_e_aba_usuarios()
+    valores = aba.get_all_values()
+    if len(valores) < 2:
+        return False, "A aba 'usuarios' está vazia."
 
-        if entrar:
-            nip_alvo = limpar_nip(nip_in)
-            senha_alvo = senha_in.strip()
-            if not nip_alvo or not senha_alvo:
-                st.error("Informe NIP e senha.")
-                return
+    cabecalhos = [str(c).strip().lower() for c in valores[0]]
+    if "nip" not in cabecalhos or "senha" not in cabecalhos:
+        return False, "As colunas 'nip' e/ou 'senha' não foram encontradas na aba 'usuarios'."
 
-            try:
-                df_u = carregar_usuarios_sheets()
-                if df_u.empty:
-                    st.error("A aba 'usuarios' está vazia.")
-                    return
+    idx_nip = cabecalhos.index("nip")
+    idx_senha = cabecalhos.index("senha")
 
-                colunas_obrigatorias = {"nip", "senha"}
-                faltando = colunas_obrigatorias - set(df_u.columns)
-                if faltando:
-                    st.error(
-                        f"Colunas ausentes na aba 'usuarios': {', '.join(sorted(faltando))}. "
-                        f"Encontradas: {', '.join(df_u.columns)}"
-                    )
-                    return
+    linhas_encontradas = [
+        (num_linha, r)
+        for num_linha, r in enumerate(valores[1:], start=2)
+        if idx_nip < len(r) and limpar_nip(r[idx_nip]) == nip_alvo
+    ]
+    if not linhas_encontradas:
+        return False, "Usuário não localizado na planilha."
+    if len(linhas_encontradas) > 1:
+        return False, "NIP duplicado na aba 'usuarios'. Procure o administrador."
 
-                df_u["_nip_norm"] = df_u["nip"].apply(limpar_nip)
-                df_u["_senha_norm"] = df_u["senha"].astype(str).str.strip()
+    num_linha, linha = linhas_encontradas[0]
+    senha_planilha = str(linha[idx_senha]).strip() if idx_senha < len(linha) else ""
+    if senha_planilha != senha_atual:
+        return False, "A senha atual informada está incorreta."
 
-                match = df_u[
-                    (df_u["_nip_norm"] == nip_alvo)
-                    & (df_u["_senha_norm"] == senha_alvo)
-                ]
-                if match.empty:
-                    st.error("NIP ou senha inválidos.")
-                    return
-
-                row = match.iloc[0]
-                if "ativo" in df_u.columns and not para_bool(row.get("ativo", False)):
-                    st.error("Usuário inativo. Procure o administrador do sistema.")
-                    return
-
-                perfil_norm = normalizar_chave(row.get("perfil", ""))
-                st.session_state["usuario_logado"] = {
-                    "nip": row["_nip_norm"],
-                    "posto_grad": str(row.get("posto_grad", "")).strip(),
-                    "nome": str(row.get("nome", "")).strip(),
-                    "email": str(row.get("email", "")).strip(),
-                    "setor": str(row.get("setor", "")).strip(),
-                    "perfil_raw": str(row.get("perfil", "")).strip(),
-                    "perfil_norm": perfil_norm,
-                    "is_gestor": para_bool(row.get("is_gestor", "")),
-                    "is_fiscal_tecnico": para_bool(row.get("is_fiscal_tecnico", "")),
-                    "is_fiscal_administrativo": para_bool(row.get("is_fiscal_administrativo", "")),
-                    "is_fiscal_setorial": para_bool(row.get("is_fiscal_setorial", "")),
-                }
-                if perfil_norm in MODULOS_DISPONIVEIS:
-                    st.session_state["modulo_ativo"] = perfil_norm
-                elif perfil_norm == "ADMIN":
-                    st.session_state["modulo_ativo"] = "LICITACOES E CONTRATOS"
-                else:
-                    st.session_state["modulo_ativo"] = perfil_norm
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Erro ao autenticar: {exc}")
-
-
-# ==============================================================================
-# EXECUÇÃO PRINCIPAL
-# ==============================================================================
-aplicar_tema_neon()
-
-if "usuario_logado" not in st.session_state:
-    tela_login()
-    st.stop()
-
-ocultar_chrome_streamlit(ocultar_header_completo=False)
-user = st.session_state["usuario_logado"]
-
-funcoes_extras = []
-if user["is_gestor"]:
-    funcoes_extras.append("Gestor")
-if user["is_fiscal_tecnico"]:
-    funcoes_extras.append("Fiscal Técnico")
-if user["is_fiscal_administrativo"]:
-    funcoes_extras.append("Fiscal Administrativo")
-if user["is_fiscal_setorial"]:
-    funcoes_extras.append("Fiscal Setorial")
-
-email_txt = f"  \nE-mail: `{user['email']}`" if user["email"] else ""
-extras_txt = f"  \nFunções: `{', '.join(funcoes_extras)}`" if funcoes_extras else ""
-
-with st.sidebar:
-    st.success(
-        f"**{user['posto_grad']} {user['nome']}**  \n"
-        f"Setor: `{user['setor']}`  \n"
-        f"Perfil: `{user['perfil_raw']}`"
-        f"{email_txt}"
-        f"{extras_txt}"
+    celula = rowcol_to_a1(num_linha, idx_senha + 1)
+    nome_aba = aba.title.replace("'", "''")
+    sh.values_update(
+        f"'{nome_aba}'!{celula}",
+        params={"valueInputOption": "RAW"},
+        body={"values": [[nova_senha]]},
     )
-    if user["perfil_norm"] == "ADMIN":
-        chaves_mod = list(MODULOS_DISPONIVEIS.keys())
-        idx_atual = (
-            chaves_mod.index(st.session_state["modulo_ativo"])
-            if st.session_state["modulo_ativo"] in chaves_mod
-            else 0
-        )
-        st.session_state["modulo_ativo"] = st.selectbox(
-            "Trocar módulo (ADMIN):",
-            chaves_mod,
-            index=idx_atual,
-            format_func=lambda k: MODULOS_DISPONIVEIS[k],
-            key="admin_sel_modulo",
-        )
-    if st.button("Sair", width="stretch", key="btn_sair"):
-        st.session_state.pop("usuario_logado", None)
-        st.session_state.pop("modulo_ativo", None)
-        st.rerun()
+    carregar_usuarios_sheets.clear()
+    return True, "Senha alterada com sucesso! Use a nova senha no próximo login."
 
-modulo_ativo = st.session_state.get("modulo_ativo", "")
 
-if modulo_ativo == "LICITACOES E CONTRATOS":
-    render_licitacoes(user)
-elif modulo_ativo == "MATERIAL":
-    render_material(user)
-elif modulo_ativo == "SETOR DEMANDANTE":
-    render_demandante(user)
-else:
-    st.info(f"O módulo **{user['perfil_raw']}** ainda não foi ativado nesta versão do VIGIA NAVAL.")
+def obter_funcoes_extras(user: dict) -> list[str]:
+    funcoes = []
+    if user.get("is_gestor"):
+        funcoes.append("Gestor")
+    if user.get("is_fiscal_tecnico"):
+        funcoes.append("Fiscal Técnico")
+    if user.get("is_fiscal_administrativo"):
+        funcoes.append("Fiscal Administrativo")
+    if user.get("is_fiscal_setorial"):
+        funcoes.append("Fiscal Setorial")
+    return funcoes
+
+
+def render_barra_superior(user: dict):
+    nome_completo = f"{user['posto_grad']} {user['nome']}".strip()
+    info_html = (
+        f'<div class="vigia-topbar-info">'
+        f'<span class="vigia-topbar-brand">🛡️ VIGIA NAVAL</span>'
+        f'<span class="vigia-topbar-user">'
+        f'<strong>{esc(nome_completo)}</strong> &nbsp;·&nbsp; '
+        f'Setor: <code>{esc(user["setor"])}</code> &nbsp;·&nbsp; '
+        f'Perfil: <code>{esc(user["perfil_raw"])}</code>'
+        f'</span>'
+        f'</div>'
+    )
+    painel_aberto = st.session_state.get("mostrar_dados_usuario", False)
+    rotulo_dados = "✖ Fechar dados" if painel_aberto else "👤 Dados do usuário"
+
+    with st.container(border=True, key="vigia_topbar"):
+        if user["perfil_norm"] == "ADMIN":
+            col_info, col_mod, col_dados, col_sair = st.columns(
+                [3.0, 1.8, 1.5, 0.9], vertical_alignment="center"
+            )
+            with col_mod:
+                chaves_mod = list(MODULOS_DISPONIVEIS.keys())
+                idx_atual = (
+                    chaves_mod.index(st.session_state["modulo_ativo"])
+                    if st.session_
