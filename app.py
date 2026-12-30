@@ -494,4 +494,206 @@ def render_barra_superior(user: dict):
                 chaves_mod = list(MODULOS_DISPONIVEIS.keys())
                 idx_atual = (
                     chaves_mod.index(st.session_state["modulo_ativo"])
-                    if st.session_
+                    if st.session_state.get("modulo_ativo") in chaves_mod
+                    else 0
+                )
+                st.session_state["modulo_ativo"] = st.selectbox(
+                    "Trocar módulo (ADMIN):",
+                    chaves_mod,
+                    index=idx_atual,
+                    format_func=lambda k: MODULOS_DISPONIVEIS[k],
+                    label_visibility="collapsed",
+                    key="admin_sel_modulo",
+                )
+        else:
+            col_info, col_dados, col_sair = st.columns(
+                [3.8, 1.5, 0.9], vertical_alignment="center"
+            )
+
+        with col_info:
+            st.markdown(info_html, unsafe_allow_html=True)
+
+        with col_dados:
+            if st.button(rotulo_dados, width="stretch", key="btn_dados_usuario"):
+                st.session_state["mostrar_dados_usuario"] = not painel_aberto
+                st.rerun()
+
+        with col_sair:
+            if st.button("🚪 Sair", width="stretch", key="btn_sair"):
+                st.session_state.pop("usuario_logado", None)
+                st.session_state.pop("modulo_ativo", None)
+                st.session_state.pop("mostrar_dados_usuario", None)
+                st.rerun()
+
+
+def render_painel_dados_usuario(user: dict):
+    funcoes_extras = obter_funcoes_extras(user)
+    funcoes_txt = ", ".join(funcoes_extras) if funcoes_extras else "Nenhuma"
+
+    with st.container(border=True, key="vigia_dados_usuario"):
+        st.markdown("#### 👤 Dados do usuário")
+        col_dados, col_senha = st.columns([1.35, 1.0], gap="large")
+
+        with col_dados:
+            st.caption("Seus dados cadastrais (alterações são realizadas pelo administrador):")
+            c1, c2 = st.columns(2)
+            with c1:
+                st.text_input("NIP:", value=user["nip"], disabled=True, key="du_nip")
+                st.text_input("Posto/Grad:", value=user["posto_grad"], disabled=True, key="du_pg")
+                st.text_input("Setor:", value=user["setor"], disabled=True, key="du_setor")
+                st.text_input("Funções extras:", value=funcoes_txt, disabled=True, key="du_func")
+            with c2:
+                st.text_input("Nome:", value=user["nome"], disabled=True, key="du_nome")
+                st.text_input(
+                    "E-mail:",
+                    value=user["email"] or "Não informado",
+                    disabled=True,
+                    key="du_email",
+                )
+                st.text_input("Perfil:", value=user["perfil_raw"], disabled=True, key="du_perfil")
+
+        with col_senha:
+            st.caption("Alterar senha de acesso:")
+            with st.form("form_trocar_senha", clear_on_submit=True):
+                senha_atual = st.text_input("Senha atual:", type="password")
+                nova_senha = st.text_input("Nova senha:", type="password")
+                confirmar_senha = st.text_input("Confirmar nova senha:", type="password")
+                salvar_senha = st.form_submit_button(
+                    "🔒 Salvar nova senha", type="primary", width="stretch"
+                )
+
+            if salvar_senha:
+                s_atual = senha_atual.strip()
+                s_nova = nova_senha.strip()
+                s_conf = confirmar_senha.strip()
+
+                if not s_atual or not s_nova or not s_conf:
+                    st.error("Preencha a senha atual, a nova senha e a confirmação.")
+                elif s_nova != s_conf:
+                    st.error("A nova senha e a confirmação não coincidem.")
+                elif len(s_nova) < 4:
+                    st.error("A nova senha deve ter pelo menos 4 caracteres.")
+                elif s_nova == s_atual:
+                    st.error("A nova senha deve ser diferente da senha atual.")
+                else:
+                    try:
+                        ok, msg = atualizar_senha_usuario_sheets(user["nip"], s_atual, s_nova)
+                        if ok:
+                            st.success(msg)
+                        else:
+                            st.error(msg)
+                    except Exception as exc:
+                        st.error(f"Erro ao atualizar senha na planilha: {exc}")
+
+
+def tela_login():
+    ocultar_chrome_streamlit(ajustar_topo_interno=False)
+    aplicar_fundo_login("LOGO-VIGIA-NAVAL.png")
+
+    _, col_l, _ = st.columns([1.15, 1.0, 1.15])
+    with col_l:
+        with st.form("form_login_vigia"):
+            st.markdown(
+                """
+<div style="text-align: center; margin-bottom: 0.8rem;">
+<h2 style="margin: 0;">🛡️ VIGIA NAVAL</h2>
+<p style="margin: 0.25rem 0 0 0; font-size: 0.88rem;">Hospital Naval de Brasília — UG 787700</p>
+</div>
+                """.strip(),
+                unsafe_allow_html=True,
+            )
+            nip_in = st.text_input("NIP:")
+            senha_in = st.text_input("Senha:", type="password")
+            entrar = st.form_submit_button("Entrar", type="primary", width="stretch")
+
+        if entrar:
+            nip_alvo = limpar_nip(nip_in)
+            senha_alvo = senha_in.strip()
+            if not nip_alvo or not senha_alvo:
+                st.error("Informe NIP e senha.")
+                return
+
+            try:
+                df_u = carregar_usuarios_sheets()
+                if df_u.empty:
+                    st.error("A aba 'usuarios' está vazia.")
+                    return
+
+                colunas_obrigatorias = {"nip", "senha"}
+                faltando = colunas_obrigatorias - set(df_u.columns)
+                if faltando:
+                    st.error(
+                        f"Colunas ausentes na aba 'usuarios': {', '.join(sorted(faltando))}. "
+                        f"Encontradas: {', '.join(df_u.columns)}"
+                    )
+                    return
+
+                df_u["_nip_norm"] = df_u["nip"].apply(limpar_nip)
+                df_u["_senha_norm"] = df_u["senha"].astype(str).str.strip()
+
+                match = df_u[
+                    (df_u["_nip_norm"] == nip_alvo)
+                    & (df_u["_senha_norm"] == senha_alvo)
+                ]
+                if match.empty:
+                    st.error("NIP ou senha inválidos.")
+                    return
+
+                row = match.iloc[0]
+                if "ativo" in df_u.columns and not para_bool(row.get("ativo", False)):
+                    st.error("Usuário inativo. Procure o administrador do sistema.")
+                    return
+
+                perfil_norm = normalizar_chave(row.get("perfil", ""))
+                st.session_state["usuario_logado"] = {
+                    "nip": row["_nip_norm"],
+                    "posto_grad": str(row.get("posto_grad", "")).strip(),
+                    "nome": str(row.get("nome", "")).strip(),
+                    "email": str(row.get("email", "")).strip(),
+                    "setor": str(row.get("setor", "")).strip(),
+                    "perfil_raw": str(row.get("perfil", "")).strip(),
+                    "perfil_norm": perfil_norm,
+                    "is_gestor": para_bool(row.get("is_gestor", "")),
+                    "is_fiscal_tecnico": para_bool(row.get("is_fiscal_tecnico", "")),
+                    "is_fiscal_administrativo": para_bool(row.get("is_fiscal_administrativo", "")),
+                    "is_fiscal_setorial": para_bool(row.get("is_fiscal_setorial", "")),
+                }
+                st.session_state["mostrar_dados_usuario"] = False
+                if perfil_norm in MODULOS_DISPONIVEIS:
+                    st.session_state["modulo_ativo"] = perfil_norm
+                elif perfil_norm == "ADMIN":
+                    st.session_state["modulo_ativo"] = "LICITACOES E CONTRATOS"
+                else:
+                    st.session_state["modulo_ativo"] = perfil_norm
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Erro ao autenticar: {exc}")
+
+
+# ==============================================================================
+# EXECUÇÃO PRINCIPAL
+# ==============================================================================
+aplicar_tema_neon()
+
+if "usuario_logado" not in st.session_state:
+    tela_login()
+    st.stop()
+
+ocultar_chrome_streamlit(ajustar_topo_interno=True)
+user = st.session_state["usuario_logado"]
+
+render_barra_superior(user)
+
+if st.session_state.get("mostrar_dados_usuario", False):
+    render_painel_dados_usuario(user)
+
+modulo_ativo = st.session_state.get("modulo_ativo", "")
+
+if modulo_ativo == "LICITACOES E CONTRATOS":
+    render_licitacoes(user)
+elif modulo_ativo == "MATERIAL":
+    render_material(user)
+elif modulo_ativo == "SETOR DEMANDANTE":
+    render_demandante(user)
+else:
+    st.info(f"O módulo **{user['perfil_raw']}** ainda não foi ativado nesta versão do VIGIA NAVAL.")
