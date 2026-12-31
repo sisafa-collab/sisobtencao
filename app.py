@@ -321,45 +321,131 @@ footer,
     )
 
 
-def aplicar_fundo_login(caminho_img: str = "LOGO-VIGIA-NAVAL.png"):
-    bg_img_css = ""
-    if os.path.exists(caminho_img):
-        with open(caminho_img, "rb") as img:
-            b64 = base64.b64encode(img.read()).decode()
-        bg_img_css = (
-            f'background-image: linear-gradient(rgba(8, 17, 28, 0.18), rgba(8, 17, 28, 0.28)), '
-            f'url("data:image/png;base64,{b64}") !important;'
-        )
-
+def aplicar_fundo_login():
     st.markdown(
-        f"""
+        """
 <style>
-.stApp {{
-  background-color: #08111c !important;
-  {bg_img_css}
-  background-size: contain !important;
-  background-position: center center !important;
-  background-repeat: no-repeat !important;
-  background-attachment: fixed !important;
-}}
+.stApp,
 [data-testid="stAppViewContainer"],
-[data-testid="stMain"] {{
+[data-testid="stMain"] {
+  background-color: #09111c !important;
+  background-image: none !important;
+}
+.block-container {
+  min-height: 100vh !important;
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: center !important;
+  max-width: 1420px !important;
+  padding: 1.5rem 4vw !important;
+  margin: 0 auto !important;
+}
+/* Logo inteira livre, fundida no fundo #09111c sem bordas nem filtro */
+.vigia-login-logo {
+  display: block;
+  width: 100%;
+  max-height: 82vh;
+  object-fit: contain;
+  margin: 0 auto;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+/* Formulário clean: sem caixa verde, só uma divisória vertical neon sutil */
+.stApp [data-testid="stForm"] {
   background: transparent !important;
-}}
-.block-container {{
-  padding-top: 10vh !important;
-  padding-bottom: 1rem !important;
+  border-style: solid !important;
+  border-width: 0 0 0 1px !important;
+  border-image: linear-gradient(to bottom, transparent 0%, rgba(var(--neon-rgb), 0.50) 50%, transparent 100%) 1 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  padding: 2.2rem 0.5rem 2.2rem 2.6rem !important;
+  max-width: 370px !important;
+  margin: 0 auto !important;
+}
+/* Título minimalista acima dos campos */
+.vigia-login-title {
+  font-size: 1.05rem;
+  font-weight: 800;
+  letter-spacing: 0.30em;
+  text-transform: uppercase;
+  color: var(--neon-texto);
+  text-shadow: 0 0 8px var(--neon-forte), 0 0 18px var(--neon-suave);
+  margin: 0 0 0.55rem 0;
+}
+.vigia-login-accent {
+  width: 44px;
+  height: 2px;
+  background: var(--neon);
+  box-shadow: 0 0 10px var(--neon-forte);
+  border-radius: 2px;
+  margin-bottom: 1.8rem;
+}
+/* Rótulos discretos e limpos */
+.stApp [data-testid="stForm"] [data-testid="stWidgetLabel"] p {
+  font-size: 0.78rem !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.14em !important;
+  text-transform: uppercase !important;
+  color: rgba(var(--neon-rgb), 0.85) !important;
+  text-shadow: none !important;
+}
+/* Campos minimalistas com linha inferior neon (sem retângulo pesado) */
+.stApp [data-testid="stForm"] [data-baseweb="input"] {
+  background: rgba(var(--neon-rgb), 0.03) !important;
+  border: none !important;
+  border-bottom: 1.5px solid rgba(var(--neon-rgb), 0.45) !important;
+  border-radius: 6px 6px 0 0 !important;
+  box-shadow: none !important;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, background 0.25s ease !important;
+}
+.stApp [data-testid="stForm"] [data-baseweb="input"]:focus-within {
+  background: rgba(var(--neon-rgb), 0.06) !important;
+  border-bottom-color: var(--neon) !important;
+  box-shadow: 0 8px 16px -10px var(--neon-forte) !important;
+}
+.stApp [data-testid="stForm"] [data-baseweb="base-input"],
+.stApp [data-testid="stForm"] [data-baseweb="input"] input,
+.stApp [data-testid="stForm"] [data-baseweb="input"] button {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+.stApp [data-testid="stForm"] [data-baseweb="input"] input:focus {
+  border: none !important;
+  box-shadow: none !important;
+}
+.stApp [data-testid="stForm"] [data-baseweb="input"] input:-webkit-autofill {
+  -webkit-box-shadow: 0 0 0 1000px #0c1a28 inset !important;
+  -webkit-text-fill-color: var(--neon-texto) !important;
+}
+/* Botão Entrar limpo e proporcional */
+.stApp [data-testid="stForm"] button[kind="primaryFormSubmit"] {
+  margin-top: 0.9rem !important;
+  min-height: 2.85rem !important;
+  letter-spacing: 0.18em !important;
+  text-transform: uppercase !important;
+  font-size: 0.88rem !important;
+  border-radius: 8px !important;
+}
+/* Celular / telas estreitas: logo em cima e divisória horizontal */
+@media (max-width: 768px) {
+.block-container {
+  padding: 1.5rem 1.2rem !important;
+  justify-content: flex-start !important;
+}
+.vigia-login-logo {
+  max-height: 42vh;
+  margin-bottom: 0.5rem;
+}
+.stApp [data-testid="stForm"] {
+  border-width: 1px 0 0 0 !important;
+  border-image: linear-gradient(to right, transparent 0%, rgba(var(--neon-rgb), 0.50) 50%, transparent 100%) 1 !important;
+  padding: 1.6rem 0.2rem 1rem 0.2rem !important;
   max-width: 100% !important;
-}}
-[data-testid="stForm"] {{
-  background: rgba(9, 17, 28, 0.80) !important;
-  backdrop-filter: blur(8px) !important;
-  -webkit-backdrop-filter: blur(8px) !important;
-  border: 1.5px solid rgba(var(--neon-rgb), 0.45) !important;
-  border-radius: 14px !important;
-  padding: 1.5rem 1.8rem !important;
-  box-shadow: 0 0 20px var(--neon-suave), 0 12px 32px rgba(0, 0, 0, 0.55) !important;
-}}
+}
+}
 </style>
         """.strip(),
         unsafe_allow_html=True,
@@ -586,24 +672,35 @@ def render_painel_dados_usuario(user: dict):
                         st.error(f"Erro ao atualizar senha na planilha: {exc}")
 
 
-def tela_login():
+def tela_login(caminho_img: str = "LOGO-VIGIA-NAVAL.png"):
     ocultar_chrome_streamlit(ajustar_topo_interno=False)
-    aplicar_fundo_login("LOGO-VIGIA-NAVAL.png")
+    aplicar_fundo_login()
 
-    _, col_l, _ = st.columns([1.15, 1.0, 1.15])
-    with col_l:
-        with st.form("form_login_vigia"):
+    col_logo, col_form = st.columns([1.75, 1.0], gap="large", vertical_alignment="center")
+
+    with col_logo:
+        if os.path.exists(caminho_img):
+            with open(caminho_img, "rb") as img:
+                b64 = base64.b64encode(img.read()).decode()
             st.markdown(
-                """
-<div style="text-align: center; margin-bottom: 0.8rem;">
-<h2 style="margin: 0;">🛡️ VIGIA NAVAL</h2>
-<p style="margin: 0.25rem 0 0 0; font-size: 0.88rem;">Hospital Naval de Brasília — UG 787700</p>
-</div>
-                """.strip(),
+                f'<img class="vigia-login-logo" src="data:image/png;base64,{b64}" alt="VIGIA NAVAL">',
                 unsafe_allow_html=True,
             )
-            nip_in = st.text_input("NIP:")
-            senha_in = st.text_input("Senha:", type="password")
+        else:
+            st.markdown(
+                '<h1 style="text-align: center;">VIGIA NAVAL</h1>',
+                unsafe_allow_html=True,
+            )
+
+    with col_form:
+        with st.form("form_login_vigia"):
+            st.markdown(
+                '<div class="vigia-login-title">Acesso</div>'
+                '<div class="vigia-login-accent"></div>',
+                unsafe_allow_html=True,
+            )
+            nip_in = st.text_input("NIP", placeholder="Somente números")
+            senha_in = st.text_input("Senha", type="password", placeholder="Digite sua senha")
             entrar = st.form_submit_button("Entrar", type="primary", width="stretch")
 
         if entrar:
